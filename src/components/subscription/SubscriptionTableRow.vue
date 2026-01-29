@@ -1,15 +1,33 @@
 <template>
-  <tr class="border-b border-border hover:bg-hover transition-colors">
+  <tr
+    :class="[
+      'group transition-colors duration-200',
+      'hover:bg-accent/6',
+      isSelected ? 'bg-accent/10' : ''
+    ]"
+    @click="handleRowClick"
+  >
+    <!-- 多选框 -->
+    <td class="w-11 text-center py-3.5 border-b border-border/50 align-middle whitespace-nowrap text-[13px] text-text relative first-cell">
+      <div class="inline-flex cursor-pointer" @click.stop="toggleSelection">
+        <div class="checkbox-inner" :class="{ 'checked': isSelected }">
+          <svg v-if="isSelected" class="h-3 w-3" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
+          </svg>
+        </div>
+      </div>
+    </td>
+
     <!-- 网站名称 -->
-    <td class="td">
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle text-[13px] text-text">
       <span
-        class="font-medium text-text block"
+        class="font-medium text-text block truncate"
         v-tooltip="subscription.website"
       >{{ subscription.website }}</span>
     </td>
 
     <!-- 网站地址 -->
-    <td class="td">
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle text-[13px] text-text">
       <a
         v-if="subscription.website_url"
         :href="normalizedUrl"
@@ -21,17 +39,17 @@
     </td>
 
     <!-- 过期时间 -->
-    <td class="td">
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle text-[13px] text-text">
       <span :class="expiryStatusClass">{{ formattedExpiryDate }}</span>
     </td>
-    
+
     <!-- 费用 -->
-    <td class="td">
-      <span class="text-text truncate block max-w-[50px]">{{ formattedCost || '-' }}</span>
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle text-[13px] text-text">
+      <span class="text-text truncate block">{{ formattedCost || '-' }}</span>
     </td>
-    
+
     <!-- 备注 -->
-    <td class="td">
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle text-[13px] text-text">
       <span
         v-if="subscription.notes"
         class="text-text-secondary truncate block cursor-pointer hover:text-text"
@@ -44,26 +62,35 @@
     </td>
 
     <!-- 标签 -->
-    <td class="td">
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle text-[13px] text-text">
+      <!-- 添加标签按钮（无标签时显示） -->
       <span
-        v-if="subscription.tag"
-        class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium min-w-[40px]"
-        :style="{ backgroundColor: subscription.tag_color || '#e5e5e5', color: getContrastColor(subscription.tag_color) }"
+        v-if="!subscription.tag"
+        class="inline-flex items-center gap-0.5 px-1.5 py-0.5 border border-dashed border-border rounded text-text-muted text-xs cursor-pointer hover:border-accent hover:text-accent transition-colors"
+        @click.stop="openTagEditor"
       >
-        {{ subscription.tag }}
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
+        </svg>
       </span>
-      <span v-else class="text-text-muted">-</span>
+      <!-- 标签（有标签时显示，可点击编辑） -->
+      <span
+        v-else
+        class="badge editable badge--sm"
+        :style="{ '--tag-color': subscription.tag_color }"
+        @click.stop="openTagEditor"
+      >{{ subscription.tag }}</span>
     </td>
-    
+
     <!-- 操作 -->
-    <td class="td text-center">
-      <div class="flex items-center justify-center gap-1">
-        <button class="btn btn--icon-sm btn--ghost" @click="$emit('edit', subscription)" v-tooltip="$t('common.edit')">
+    <td class="px-2.5 py-3.5 border-b border-border/50 align-middle whitespace-nowrap text-[13px] text-text">
+      <div class="flex items-center justify-center gap-1.5">
+        <button class="btn btn--ghost btn--icon-sm" @click="$emit('edit', subscription)" v-tooltip="$t('common.edit')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
             <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/>
           </svg>
         </button>
-        <button class="btn btn--icon-sm btn--ghost text-danger" @click="$emit('delete', subscription)" v-tooltip="$t('common.delete')">
+        <button class="btn btn--ghost btn--icon-sm text-danger" @click="$emit('delete', subscription)" v-tooltip="$t('common.delete')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
             <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>
           </svg>
@@ -71,23 +98,93 @@
       </div>
     </td>
   </tr>
+
+  <!-- 标签编辑模态框 -->
+  <TagEditorModal
+    v-model:visible="showTagEditor"
+    :token="subscriptionAsToken"
+    :all-tokens="allSubscriptionsAsTokens"
+    @save="handleTagSave"
+    @clear="handleTagClear"
+  />
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useI18n } from 'vue-i18n'
+import TagEditorModal from '../token/TagEditorModal.vue'
 
 const { t: $t, locale } = useI18n()
+
+const DEFAULT_TAG_COLOR = '#f97316'
 
 const props = defineProps({
   subscription: {
     type: Object,
     required: true
+  },
+  isSelected: {
+    type: Boolean,
+    default: false
+  },
+  selectionMode: {
+    type: Boolean,
+    default: false
+  },
+  allSubscriptions: {
+    type: Array,
+    default: () => []
   }
 })
 
-defineEmits(['edit', 'delete'])
+const emit = defineEmits(['edit', 'delete', 'select', 'subscription-updated'])
+
+const showTagEditor = ref(false)
+
+// 选择和点击
+const toggleSelection = () => {
+  emit('select', props.subscription.id)
+}
+
+const handleRowClick = () => {
+  if (props.selectionMode) {
+    toggleSelection()
+  }
+}
+
+// 标签相关
+const subscriptionAsToken = computed(() => ({
+  tag_name: props.subscription.tag || '',
+  tag_color: props.subscription.tag_color || ''
+}))
+
+const allSubscriptionsAsTokens = computed(() =>
+  props.allSubscriptions.map(sub => ({
+    tag_name: sub.tag || '',
+    tag_color: sub.tag_color || ''
+  }))
+)
+
+const openTagEditor = () => {
+  showTagEditor.value = true
+}
+
+const handleTagSave = ({ tagName, tagColor }) => {
+  props.subscription.tag = tagName
+  props.subscription.tag_color = tagColor
+  props.subscription.updated_at = Math.floor(Date.now() / 1000)
+  emit('subscription-updated', props.subscription)
+  window.$notify?.success($t('messages.tagUpdated'))
+}
+
+const handleTagClear = () => {
+  props.subscription.tag = ''
+  props.subscription.tag_color = ''
+  props.subscription.updated_at = Math.floor(Date.now() / 1000)
+  emit('subscription-updated', props.subscription)
+  window.$notify?.success($t('messages.tagCleared'))
+}
 
 const copyNotes = async () => {
   if (!props.subscription.notes) return

@@ -106,10 +106,7 @@
       <!-- Empty State -->
       <div v-else-if="showEmptyState" class="flex flex-col items-center justify-center py-[60px] px-5 text-text-secondary">
         <div class="text-text-muted mb-[18px] opacity-60">
-          <svg width="64" height="64" viewBox="0 0 24 24" fill="currentColor">
-            <path
-              d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z" />
-          </svg>
+          <img src="/icons/antigravity.png" alt="Antigravity" width="64" height="64" />
         </div>
         <p class="mt-4 text-sm">{{ $t('common.noSearchResults') }}</p>
       </div>
@@ -360,6 +357,18 @@
           <span>{{ showRealEmail ? $t('tokenList.hideRealEmail') : $t('tokenList.showRealEmail') }}</span>
         </button>
 
+        <!-- 导出账号 -->
+        <button
+          class="btn btn--ghost btn--sm inline-flex items-center gap-2"
+          @click="exportAccounts"
+          v-tooltip="$t('platform.antigravity.export')"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
+          </svg>
+          <span>{{ $t('platform.antigravity.export') }}</span>
+        </button>
+
         <!-- 自定义 Antigravity 路径按钮 -->
         <button
           class="btn btn--ghost btn--sm inline-flex items-center gap-2"
@@ -475,6 +484,7 @@
 <script setup>
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { downloadDir } from '@tauri-apps/api/path'
 import { useI18n } from 'vue-i18n'
 import AccountCard from '../antigravity/AccountCard.vue'
 import AccountTableRow from '../antigravity/AccountTableRow.vue'
@@ -870,7 +880,7 @@ const toggleViewMode = () => {
 }
 
 // 导出账号
-const exportAccounts = () => {
+const exportAccounts = async () => {
   try {
     const dataStr = JSON.stringify(accounts.value, null, 2)
     const dataBlob = new Blob([dataStr], { type: 'application/json' })
@@ -882,10 +892,13 @@ const exportAccounts = () => {
     link.click()
     document.body.removeChild(link)
     URL.revokeObjectURL(url)
-    window.$notify.success($t('antigravity.exportSuccess'))
+
+    // 获取下载文件夹路径
+    const downloadsPath = await downloadDir()
+    window.$notify.success($t('platform.antigravity.exportSuccess') + '\n' + $t('platform.antigravity.fileSavedIn', { path: downloadsPath }))
   } catch (error) {
     console.error('Export failed:', error)
-    window.$notify.error($t('antigravity.exportFailed'))
+    window.$notify.error($t('platform.antigravity.exportFailed'))
   }
 }
 

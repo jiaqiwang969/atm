@@ -118,8 +118,13 @@
             v-for="sub in paginatedSubscriptions"
             :key="sub.id"
             :subscription="sub"
+            :is-selected="selectedSubscriptionIds.has(sub.id)"
+            :selection-mode="isSelectionMode"
+            :all-subscriptions="subscriptions"
             @edit="handleEdit"
             @delete="handleDelete"
+            @select="toggleSubscriptionSelection"
+            @subscription-updated="handleSubscriptionUpdated"
           />
         </div>
 
@@ -128,6 +133,18 @@
           <table class="table table-fixed">
             <thead>
               <tr>
+                <th class="th w-11 text-center">
+                  <div class="inline-flex items-center justify-center h-5 cursor-pointer" @click="toggleSelectAll">
+                    <div class="checkbox-inner" :class="{ 'checked': isAllSelected || isPartialSelected }">
+                      <svg v-if="isAllSelected" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
+                      </svg>
+                      <svg v-else-if="isPartialSelected" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M19 13H5v-2h14v2z" />
+                      </svg>
+                    </div>
+                  </div>
+                </th>
                 <th class="th w-[120px]">{{ $t('subscriptions.fields.website') }}</th>
                 <th class="th">{{ $t('subscriptions.fields.websiteUrl') }}</th>
                 <th class="th w-[100px]">{{ $t('subscriptions.fields.expiryDate') }}</th>
@@ -142,8 +159,12 @@
                 v-for="sub in paginatedSubscriptions"
                 :key="sub.id"
                 :subscription="sub"
+                :is-selected="selectedSubscriptionIds.has(sub.id)"
+                :selection-mode="isSelectionMode"
                 @edit="handleEdit"
                 @delete="handleDelete"
+                @select="toggleSubscriptionSelection"
+                @subscription-updated="handleSubscriptionUpdated"
               />
             </tbody>
           </table>
@@ -351,11 +372,52 @@
       @sync="handleSync"
       @mark-all-for-sync="handleMarkAllForSync"
     />
+
+    <!-- 批量操作工具栏 -->
+    <BatchToolbar
+      :visible="isSelectionMode"
+      :selected-count="selectedSubscriptionIds.size"
+      @select-all="selectAllOnPage"
+      @clear="clearSelection"
+    >
+      <template #actions>
+        <!-- 批量编辑标签 -->
+        <button
+          @click="showBatchTagEditor = true"
+          class="btn btn--icon btn--ghost"
+          v-tooltip="$t('tokenList.batchEditTag')"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58.55 0 1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41 0-.55-.23-1.06-.59-1.42zM5.5 7C4.67 7 4 6.33 4 5.5S4.67 4 5.5 4 7 4.67 7 5.5 6.33 7 5.5 7z"/>
+          </svg>
+        </button>
+
+        <!-- 批量删除 -->
+        <button
+          @click="handleBatchDeleteSelected"
+          class="btn btn--icon btn--ghost text-danger hover:bg-danger-muted"
+          v-tooltip="$t('common.batchDelete')"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" />
+          </svg>
+        </button>
+      </template>
+    </BatchToolbar>
+
+    <!-- 批量编辑标签模态框 -->
+    <TagEditorModal
+      v-model:visible="showBatchTagEditor"
+      :tokens="selectedSubscriptions"
+      :all-tokens="allSubscriptionsAsTokens"
+      @save="handleBatchTagSave"
+      @clear="handleBatchTagClear"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, nextTick, toRefs } from 'vue'
+import { ref, computed, onMounted, nextTick, toRefs, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { useStorageSync } from '@/composables/useStorageSync'
@@ -363,6 +425,8 @@ import ActionToolbar from '../common/ActionToolbar.vue'
 import FixedPaginationLayout from '../common/FixedPaginationLayout.vue'
 import Pagination from '../common/Pagination.vue'
 import SyncQueueModal from '../common/SyncQueueModal.vue'
+import BatchToolbar from '../common/BatchToolbar.vue'
+import TagEditorModal from '../token/TagEditorModal.vue'
 import SubscriptionCard from '../subscription/SubscriptionCard.vue'
 import SubscriptionTableRow from '../subscription/SubscriptionTableRow.vue'
 import SubscriptionDialog from '../subscription/SubscriptionDialog.vue'
@@ -401,6 +465,10 @@ const sortOrder = ref('desc')
 // 分页状态
 const currentPage = ref(1)
 const pageSize = ref(20)
+
+// 批量操作状态
+const selectedSubscriptionIds = ref(new Set())
+const showBatchTagEditor = ref(false)
 
 // 使用双向存储同步
 const {
@@ -581,6 +649,34 @@ const shouldShowPagination = computed(() => !isLoading.value && filteredSubscrip
 // 空状态判断
 const showEmptyState = computed(() => filteredSubscriptions.value.length === 0)
 
+// 批量操作计算属性
+const isSelectionMode = computed(() => selectedSubscriptionIds.value.size > 0)
+
+const selectedSubscriptions = computed(() => {
+  return subscriptions.value
+    .filter(s => selectedSubscriptionIds.value.has(s.id))
+    .map(sub => ({
+      id: sub.id,
+      tag_name: sub.tag || '',
+      tag_color: sub.tag_color || ''
+    }))
+})
+
+const allSubscriptionsAsTokens = computed(() =>
+  subscriptions.value.map(sub => ({
+    tag_name: sub.tag || '',
+    tag_color: sub.tag_color || ''
+  }))
+)
+
+const isAllSelected = computed(() => {
+  return paginatedSubscriptions.value.length > 0 && paginatedSubscriptions.value.every(s => selectedSubscriptionIds.value.has(s.id))
+})
+
+const isPartialSelected = computed(() => {
+  return selectedSubscriptionIds.value.size > 0 && !isAllSelected.value
+})
+
 // 工具栏模式切换
 const setToolbarMode = (mode) => {
   toolbarMode.value = toolbarMode.value === mode ? 'hidden' : mode
@@ -736,6 +832,152 @@ const handleDelete = async (subscription) => {
 const closeDialog = () => {
   showAddDialog.value = false
   editingSubscription.value = null
+}
+
+// 批量操作方法
+const toggleSubscriptionSelection = (subscriptionId) => {
+  const newSet = new Set(selectedSubscriptionIds.value)
+  if (newSet.has(subscriptionId)) {
+    newSet.delete(subscriptionId)
+  } else {
+    newSet.add(subscriptionId)
+  }
+  selectedSubscriptionIds.value = newSet
+}
+
+const toggleSelectAll = () => {
+  const currentIds = paginatedSubscriptions.value.map(s => s.id)
+  const allSelected = currentIds.every(id => selectedSubscriptionIds.value.has(id))
+
+  const newSet = new Set(selectedSubscriptionIds.value)
+  if (allSelected) {
+    currentIds.forEach(id => newSet.delete(id))
+  } else {
+    currentIds.forEach(id => newSet.add(id))
+  }
+  selectedSubscriptionIds.value = newSet
+}
+
+const selectAllOnPage = () => {
+  const newSet = new Set(selectedSubscriptionIds.value)
+  paginatedSubscriptions.value.forEach(s => newSet.add(s.id))
+  selectedSubscriptionIds.value = newSet
+}
+
+const clearSelection = () => {
+  selectedSubscriptionIds.value = new Set()
+}
+
+// 批量删除
+const handleBatchDeleteSelected = async () => {
+  const confirmed = await window.$confirm?.({
+    title: $t('subscriptions.batchDeleteConfirm.title'),
+    message: $t('subscriptions.batchDeleteConfirm.message', { count: selectedSubscriptionIds.value.size }),
+    confirmText: $t('common.delete'),
+    cancelText: $t('common.cancel'),
+    type: 'danger'
+  })
+  if (confirmed) {
+    try {
+      for (const subscriptionId of selectedSubscriptionIds.value) {
+        const subscription = subscriptions.value.find(s => s.id === subscriptionId)
+        await invoke('subscription_delete', { id: subscriptionId })
+        if (subscription) {
+          markItemDeletion(subscription)
+        }
+      }
+      selectedSubscriptionIds.value = new Set()
+      await loadSubscriptions()
+      window.$notify?.success($t('subscriptions.messages.batchDeleteSuccess'))
+    } catch (error) {
+      console.error('Failed to batch delete subscriptions:', error)
+      window.$notify?.error($t('subscriptions.messages.deleteFailed'))
+    }
+  }
+}
+
+// 批量编辑标签 - 保存
+const handleBatchTagSave = async ({ tagName, tagColor }) => {
+  if (selectedSubscriptionIds.value.size === 0) return
+
+  const selectedIds = Array.from(selectedSubscriptionIds.value)
+  let updatedCount = 0
+
+  for (const subscriptionId of selectedIds) {
+    const subscription = subscriptions.value.find(s => s.id === subscriptionId)
+    if (subscription) {
+      subscription.tag = tagName
+      subscription.tag_color = tagColor
+      subscription.updated_at = Math.floor(Date.now() / 1000)
+      updatedCount++
+      markItemUpsert(subscription)
+    }
+  }
+
+  // 保存更改到后端
+  try {
+    for (const subscriptionId of selectedIds) {
+      const subscription = subscriptions.value.find(s => s.id === subscriptionId)
+      if (subscription) {
+        await invoke('subscription_update', { subscription })
+      }
+    }
+  } catch (error) {
+    console.error('Failed to save subscriptions:', error)
+  }
+
+  clearSelection()
+  window.$notify?.success($t('tokenList.batchTagUpdated', { count: updatedCount }))
+}
+
+// 批量编辑标签 - 清除
+const handleBatchTagClear = async () => {
+  if (selectedSubscriptionIds.value.size === 0) return
+
+  const selectedIds = Array.from(selectedSubscriptionIds.value)
+  let clearedCount = 0
+
+  for (const subscriptionId of selectedIds) {
+    const subscription = subscriptions.value.find(s => s.id === subscriptionId)
+    if (subscription) {
+      subscription.tag = ''
+      subscription.tag_color = ''
+      subscription.updated_at = Math.floor(Date.now() / 1000)
+      clearedCount++
+      markItemUpsert(subscription)
+    }
+  }
+
+  // 保存更改到后端
+  try {
+    for (const subscriptionId of selectedIds) {
+      const subscription = subscriptions.value.find(s => s.id === subscriptionId)
+      if (subscription) {
+        await invoke('subscription_update', { subscription })
+      }
+    }
+  } catch (error) {
+    console.error('Failed to save subscriptions:', error)
+  }
+
+  clearSelection()
+  window.$notify?.success($t('tokenList.batchTagCleared', { count: clearedCount }))
+}
+
+// 订阅更新处理（标签等属性）
+const handleSubscriptionUpdated = async (updatedSubscription) => {
+  if (!updatedSubscription?.id) return
+  try {
+    const index = subscriptions.value.findIndex(s => s.id === updatedSubscription.id)
+    if (index !== -1) {
+      subscriptions.value[index] = { ...subscriptions.value[index], ...updatedSubscription }
+    }
+    await invoke('subscription_update', { subscription: updatedSubscription })
+    markItemUpsert(updatedSubscription)
+  } catch (error) {
+    console.error('Failed to update subscription:', error)
+    window.$notify?.error($t('messages.updateFailed'))
+  }
 }
 
 // 初始化
