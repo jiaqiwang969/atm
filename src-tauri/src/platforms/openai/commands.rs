@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use tauri::{AppHandle, Manager, State};
 
@@ -361,9 +362,206 @@ pub async fn openai_load_accounts_json(app: AppHandle) -> Result<String, String>
     }
 }
 
-/// 添加账号（使用 refresh_token，邮箱必须来自 id_token）
-#[tauri::command]
-pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result<Account, String> {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpenAIImportSourceFile {
+    name: String,
+    content: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OpenAIImportItem {
+    Rt {
+        value: String,
+        source_name: String,
+    },
+    Cpa {
+        email: String,
+        account_id: Option<String>,
+        access_token: String,
+        refresh_token: Option<String>,
+        id_token: Option<String>,
+        source_name: String,
+    },
+}
+
+#[derive(serde::Serialize)]
+pub struct OpenAIImportPreview {
+    selected_files: usize,
+    skipped_duplicates: usize,
+    skipped_invalid: usize,
+    items: Vec<OpenAIImportItem>,
+}
+
+#[derive(serde::Serialize)]
+pub struct OpenAIImportResultItem {
+    success: bool,
+    email: String,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct OpenAIBatchImportResult {
+    success_count: usize,
+    failed_count: usize,
+    total: usize,
+    results: Vec<OpenAIImportResultItem>,
+    account_ids: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ScoredImportCandidate {
+    item: OpenAIImportItem,
+    last_refresh: Option<String>,
+    expired: Option<String>,
+}
+
+fn parse_optional_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn normalize_refresh_token_item(value: &str, source_name: &str) -> Option<OpenAIImportItem> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(OpenAIImportItem::Rt {
+            value: trimmed.to_string(),
+            source_name: source_name.to_string(),
+        })
+    }
+}
+
+fn normalize_import_candidate(
+    value: &serde_json::Value,
+    source_name: &str,
+) -> Option<ScoredImportCandidate> {
+    let item = if let Some(access_token) = parse_optional_string(value, "access_token") {
+        OpenAIImportItem::Cpa {
+            email: parse_optional_string(value, "email").unwrap_or_default(),
+            account_id: parse_optional_string(value, "account_id"),
+            access_token,
+            refresh_token: parse_optional_string(value, "refresh_token"),
+            id_token: parse_optional_string(value, "id_token"),
+            source_name: source_name.to_string(),
+        }
+    } else if let Some(token) = value.get("token") {
+        if matches!(
+            value
+                .get("account_type")
+                .and_then(serde_json::Value::as_str),
+            Some("api")
+        ) {
+            return None;
+        }
+
+        let access_token = parse_optional_string(token, "access_token")?;
+        OpenAIImportItem::Cpa {
+            email: parse_optional_string(value, "email").unwrap_or_default(),
+            account_id: parse_optional_string(value, "chatgpt_account_id")
+                .or_else(|| parse_optional_string(value, "account_id")),
+            access_token,
+            refresh_token: parse_optional_string(token, "refresh_token"),
+            id_token: parse_optional_string(token, "id_token"),
+            source_name: source_name.to_string(),
+        }
+    } else {
+        return None;
+    };
+
+    Some(ScoredImportCandidate {
+        item,
+        last_refresh: parse_optional_string(value, "last_refresh"),
+        expired: parse_optional_string(value, "expired"),
+    })
+}
+
+fn import_item_key(item: &OpenAIImportItem) -> String {
+    match item {
+        OpenAIImportItem::Rt { value, .. } => format!("rt::{}", value.trim()),
+        OpenAIImportItem::Cpa {
+            email,
+            account_id,
+            refresh_token,
+            access_token,
+            ..
+        } => {
+            let email = email.trim().to_lowercase();
+            let account_id = account_id
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+
+            if !email.is_empty() || !account_id.is_empty() {
+                format!("cpa::{email}::{account_id}")
+            } else if let Some(refresh_token) = refresh_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
+                format!("cpa_rt::{refresh_token}")
+            } else {
+                format!("cpa_at::{}", access_token.trim())
+            }
+        }
+    }
+}
+
+fn compare_candidate_recency(
+    left: &ScoredImportCandidate,
+    right: &ScoredImportCandidate,
+) -> std::cmp::Ordering {
+    (
+        left.last_refresh.as_deref().unwrap_or(""),
+        left.expired.as_deref().unwrap_or(""),
+    )
+        .cmp(&(
+            right.last_refresh.as_deref().unwrap_or(""),
+            right.expired.as_deref().unwrap_or(""),
+        ))
+}
+
+fn import_item_sort_key(item: &OpenAIImportItem) -> (u8, String, String) {
+    match item {
+        OpenAIImportItem::Cpa {
+            email, source_name, ..
+        } => (0, email.to_lowercase(), source_name.to_lowercase()),
+        OpenAIImportItem::Rt { value, source_name } => (
+            1,
+            source_name.to_lowercase(),
+            format!("{}::{}", value.len(), &value.chars().take(8).collect::<String>()),
+        ),
+    }
+}
+
+fn import_item_display_name(item: &OpenAIImportItem) -> String {
+    match item {
+        OpenAIImportItem::Cpa {
+            email,
+            source_name,
+            ..
+        } => {
+            if email.trim().is_empty() {
+                source_name.clone()
+            } else {
+                email.clone()
+            }
+        }
+        OpenAIImportItem::Rt { source_name, .. } => source_name.clone(),
+    }
+}
+
+async fn openai_add_account_internal(
+    app: &AppHandle,
+    refresh_token: String,
+    existing_accounts: &mut Vec<Account>,
+) -> Result<Account, String> {
     // 1. 使用 refresh_token 获取 access_token
     let token_res = oauth::refresh_token(&refresh_token).await?;
 
@@ -400,7 +598,6 @@ pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result
         .and_then(oauth::extract_openai_auth_json);
     println!("Parsed OpenAIUserInfo: {:?}", user_info);
 
-    // 获取 chatgpt_account_id
     let chatgpt_account_id = user_info
         .as_ref()
         .and_then(|u| u.chatgpt_account_id.clone());
@@ -411,24 +608,18 @@ pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "Failed to get email from token".to_string())?;
 
-    // 加载现有账号用于去重检查
-    let existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
-
     println!("=== OpenAI Add Account ===");
     println!("Email: {}", email);
     println!("ChatGPT Account ID: {:?}", chatgpt_account_id);
 
-    // 检查账号是否已存在（邮箱和 account_id 都相同）
-    if Account::is_duplicate(&email, &chatgpt_account_id, &existing_accounts) {
+    if Account::is_duplicate(&email, &chatgpt_account_id, existing_accounts) {
         return Err("该账号已存在".to_string());
     }
 
-    // 生成唯一的邮箱（相同邮箱不同 account_id 时添加序号）
     let unique_email =
-        Account::generate_unique_email(&email, &chatgpt_account_id, &existing_accounts);
+        Account::generate_unique_email(&email, &chatgpt_account_id, existing_accounts);
     println!("Unique Email: {}", unique_email);
 
-    // 2. 构造 TokenData（优先使用接口返回的新 refresh_token，未返回则保留用户提供的）
     let now = chrono::Utc::now().timestamp();
     let token = TokenData::new(
         token_res.access_token.clone(),
@@ -442,7 +633,6 @@ pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result
         token_res.token_type,
     );
 
-    // 3. 创建账号
     let mut account = Account::new_oauth(
         unique_email,
         token,
@@ -452,34 +642,21 @@ pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result
     );
     account.openai_auth_json = openai_auth_json;
 
-    // 4. 保存账号
-    storage::save_account(&app, &account).await?;
+    storage::save_account(app, &account).await?;
+    existing_accounts.push(account.clone());
 
     Ok(account)
 }
 
-/// 从 JWT 的 payload 中解析 exp 字段
-fn parse_jwt_exp(jwt: &str) -> Option<i64> {
-    let payload = jwt.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload.as_bytes())
-        .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    claims.get("exp")?.as_i64()
-}
-
-/// 直接导入 CPA 格式账号（无需调用 OpenAI API）
-#[tauri::command]
-pub async fn openai_import_account_direct(
-    app: AppHandle,
+async fn openai_import_account_direct_internal(
+    app: &AppHandle,
     email: String,
     account_id: Option<String>,
     access_token: String,
     refresh_token: Option<String>,
     id_token: Option<String>,
+    existing_accounts: &mut Vec<Account>,
 ) -> Result<Account, String> {
-    let existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
-
     let chatgpt_account_id = account_id.clone().or_else(|| {
         id_token
             .as_deref()
@@ -487,12 +664,12 @@ pub async fn openai_import_account_direct(
             .and_then(|u| u.chatgpt_account_id)
     });
 
-    if Account::is_duplicate(&email, &chatgpt_account_id, &existing_accounts) {
+    if Account::is_duplicate(&email, &chatgpt_account_id, existing_accounts) {
         return Err(format!("账号已存在: {}", email));
     }
 
     let unique_email =
-        Account::generate_unique_email(&email, &chatgpt_account_id, &existing_accounts);
+        Account::generate_unique_email(&email, &chatgpt_account_id, existing_accounts);
 
     let user_info = id_token.as_deref().and_then(oauth::parse_id_token);
     let openai_auth_json = id_token
@@ -521,9 +698,239 @@ pub async fn openai_import_account_direct(
     );
     account.openai_auth_json = openai_auth_json;
 
-    storage::save_account(&app, &account).await?;
+    storage::save_account(app, &account).await?;
+    existing_accounts.push(account.clone());
 
     Ok(account)
+}
+
+#[tauri::command]
+pub async fn openai_preview_import_files(
+    files: Vec<OpenAIImportSourceFile>,
+) -> Result<OpenAIImportPreview, String> {
+    if files.is_empty() {
+        return Err("No files selected".to_string());
+    }
+
+    let mut skipped_duplicates = 0usize;
+    let mut skipped_invalid = 0usize;
+    let mut cpa_items: HashMap<String, ScoredImportCandidate> = HashMap::new();
+    let mut rt_items: HashMap<String, OpenAIImportItem> = HashMap::new();
+
+    for file in &files {
+        let source_name = file.name.trim();
+        let source_name = if source_name.is_empty() {
+            "import.json"
+        } else {
+            source_name
+        };
+
+        let json: serde_json::Value = match serde_json::from_str(&file.content) {
+            Ok(value) => value,
+            Err(_) => {
+                skipped_invalid += 1;
+                continue;
+            }
+        };
+
+        let mut candidates = Vec::new();
+        match &json {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    match item {
+                        serde_json::Value::String(value) => {
+                            if let Some(candidate) = normalize_refresh_token_item(value, source_name)
+                            {
+                                candidates.push(candidate);
+                            } else {
+                                skipped_invalid += 1;
+                            }
+                        }
+                        other => {
+                            if let Some(candidate) = normalize_import_candidate(other, source_name) {
+                                let key = import_item_key(&candidate.item);
+                                match cpa_items.get_mut(&key) {
+                                    Some(existing) => {
+                                        skipped_duplicates += 1;
+                                        if compare_candidate_recency(&candidate, existing).is_gt() {
+                                            *existing = candidate;
+                                        }
+                                    }
+                                    None => {
+                                        cpa_items.insert(key, candidate);
+                                    }
+                                }
+                            } else {
+                                skipped_invalid += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            serde_json::Value::String(value) => {
+                if let Some(candidate) = normalize_refresh_token_item(value, source_name) {
+                    candidates.push(candidate);
+                } else {
+                    skipped_invalid += 1;
+                }
+            }
+            other => {
+                if let Some(candidate) = normalize_import_candidate(other, source_name) {
+                    let key = import_item_key(&candidate.item);
+                    match cpa_items.get_mut(&key) {
+                        Some(existing) => {
+                            skipped_duplicates += 1;
+                            if compare_candidate_recency(&candidate, existing).is_gt() {
+                                *existing = candidate;
+                            }
+                        }
+                        None => {
+                            cpa_items.insert(key, candidate);
+                        }
+                    }
+                } else {
+                    skipped_invalid += 1;
+                }
+            }
+        }
+
+        for candidate in candidates {
+            let key = import_item_key(&candidate);
+            if rt_items.insert(key, candidate).is_some() {
+                skipped_duplicates += 1;
+            }
+        }
+    }
+
+    let mut items = cpa_items
+        .into_values()
+        .map(|candidate| candidate.item)
+        .collect::<Vec<_>>();
+    items.extend(rt_items.into_values());
+    items.sort_by_key(import_item_sort_key);
+
+    if items.is_empty() {
+        return Err("No valid account data found in selected files".to_string());
+    }
+
+    Ok(OpenAIImportPreview {
+        selected_files: files.len(),
+        skipped_duplicates,
+        skipped_invalid,
+        items,
+    })
+}
+
+#[tauri::command]
+pub async fn openai_import_accounts_batch(
+    app: AppHandle,
+    items: Vec<OpenAIImportItem>,
+) -> Result<OpenAIBatchImportResult, String> {
+    if items.is_empty() {
+        return Err("No accounts to import".to_string());
+    }
+
+    let mut existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
+    let mut results = Vec::with_capacity(items.len());
+    let mut account_ids = Vec::new();
+    let mut success_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for item in items {
+        let label = import_item_display_name(&item);
+        let result = match item {
+            OpenAIImportItem::Rt { value, .. } => {
+                openai_add_account_internal(&app, value, &mut existing_accounts).await
+            }
+            OpenAIImportItem::Cpa {
+                email,
+                account_id,
+                access_token,
+                refresh_token,
+                id_token,
+                ..
+            } => {
+                openai_import_account_direct_internal(
+                    &app,
+                    email,
+                    account_id,
+                    access_token,
+                    refresh_token,
+                    id_token,
+                    &mut existing_accounts,
+                )
+                .await
+            }
+        };
+
+        match result {
+            Ok(account) => {
+                account_ids.push(account.id.clone());
+                results.push(OpenAIImportResultItem {
+                    success: true,
+                    email: account.email,
+                    error: None,
+                });
+                success_count += 1;
+            }
+            Err(error) => {
+                results.push(OpenAIImportResultItem {
+                    success: false,
+                    email: label,
+                    error: Some(error),
+                });
+                failed_count += 1;
+            }
+        }
+    }
+
+    Ok(OpenAIBatchImportResult {
+        success_count,
+        failed_count,
+        total: success_count + failed_count,
+        results,
+        account_ids,
+    })
+}
+
+/// 添加账号（使用 refresh_token，邮箱必须来自 id_token）
+#[tauri::command]
+pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result<Account, String> {
+    let mut existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
+    openai_add_account_internal(&app, refresh_token, &mut existing_accounts).await
+}
+
+/// 从 JWT 的 payload 中解析 exp 字段
+fn parse_jwt_exp(jwt: &str) -> Option<i64> {
+    let payload = jwt.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.as_bytes())
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims.get("exp")?.as_i64()
+}
+
+/// 直接导入 CPA 格式账号（无需调用 OpenAI API）
+#[tauri::command]
+pub async fn openai_import_account_direct(
+    app: AppHandle,
+    email: String,
+    account_id: Option<String>,
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+) -> Result<Account, String> {
+    let mut existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
+    openai_import_account_direct_internal(
+        &app,
+        email,
+        account_id,
+        access_token,
+        refresh_token,
+        id_token,
+        &mut existing_accounts,
+    )
+    .await
 }
 
 /// 添加 API 类型账号

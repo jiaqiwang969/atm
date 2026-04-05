@@ -427,6 +427,7 @@ const periodStats = ref({ todayRequests: 0, todayTokens: 0, weekRequests: 0, wee
 const allTimeStats = ref({ requests: 0, tokens: 0 })
 
 const apiKeyInput = ref('')
+const isApiKeyDirty = ref(false)
 const poolStrategy = ref('round-robin')
 const selectedAccountId = ref('')
 const isChangingStrategy = ref(false)
@@ -596,11 +597,15 @@ const loadServerStatus = async () => {
 const loadAccessConfig = async () => {
   const raw = await invoke('get_codex_access_config')
   const data = toCamel(raw)
+  const persistedApiKey = data.apiKey || ''
   accessConfig.value = {
     serverUrl: data.serverUrl || `http://127.0.0.1:${SHARED_PORT}`,
-    apiKey: data.apiKey || ''
+    apiKey: persistedApiKey
   }
-  apiKeyInput.value = accessConfig.value.apiKey
+  if (!isApiKeyDirty.value || apiKeyInput.value === persistedApiKey) {
+    apiKeyInput.value = persistedApiKey
+    isApiKeyDirty.value = false
+  }
 }
 
 const loadPoolStatus = async () => {
@@ -787,10 +792,16 @@ const saveAccessConfig = async () => {
   if (isSavingConfig.value) return
   isSavingConfig.value = true
   try {
-    await invoke('set_codex_access_config', {
+    const raw = await invoke('set_codex_access_config', {
       apiKey: apiKeyInput.value
     })
-    accessConfig.value.apiKey = apiKeyInput.value
+    const data = toCamel(raw)
+    accessConfig.value = {
+      serverUrl: data.serverUrl || accessConfig.value.serverUrl,
+      apiKey: data.apiKey || ''
+    }
+    apiKeyInput.value = accessConfig.value.apiKey
+    isApiKeyDirty.value = false
   } catch (error) {
     window.$notify?.error($t('platform.openai.codexDialog.saveConfigFailed', { error: error?.message || error }))
   } finally {
@@ -800,7 +811,8 @@ const saveAccessConfig = async () => {
 
 // 监听 API Key 变化，自动保存
 watch(apiKeyInput, (newVal, oldVal) => {
-  if (newVal !== oldVal && newVal !== accessConfig.value.apiKey) {
+  isApiKeyDirty.value = newVal !== (accessConfig.value.apiKey || '')
+  if (newVal !== oldVal && isApiKeyDirty.value) {
     saveApiKeyDebounced()
   }
 })

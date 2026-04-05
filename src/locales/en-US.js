@@ -1681,11 +1681,13 @@ export default {
       },
       importDialog: {
         title: 'Import OpenAI Accounts',
-        info: 'Supports importing Refresh Token arrays or CPA format account files (single object or array).',
+        info: 'Supports importing one or multiple JSON files, including Refresh Token arrays, CPA account files, and ATM export format.',
         formatExample: 'Import Format',
         selectFile: 'Select File',
-        clickToSelect: 'Click to select JSON file',
-        supportFormat: 'Supports RT array / CPA single object / CPA object array',
+        clickToSelect: 'Click to select one or more JSON files',
+        supportFormat: 'Supports RT array / CPA single object / CPA object array / ATM export format / multiple token_*.json files',
+        selectedFiles: '{count} files selected',
+        fileSummary: '{files} files, loaded {valid} accounts, skipped {duplicates} duplicates, ignored {invalid} invalid entries',
         reselect: 'Reselect',
         previewTitle: 'Preview ({count} accounts)',
         resultTitle: 'Import Result',
@@ -1801,7 +1803,8 @@ export default {
         deleteFailed: 'Delete failed: {error}',
         batchDeleteConfirm: 'Are you sure you want to delete {count} selected accounts?',
         noSelection: 'Please select accounts to operate',
-        importSuccess: 'Successfully imported {count} accounts'
+        importSuccess: 'Successfully imported {count} accounts',
+        importQuotaRefreshSkipped: 'Skipped automatic quota refresh for {count} imported accounts; refresh them manually when needed'
       }
     },
     claude: {
@@ -2050,4 +2053,3 @@ export default {
     syncResult: 'Fetched {total}, created {created}, updated {updated}, skipped {skipped}'
   }
 }
-

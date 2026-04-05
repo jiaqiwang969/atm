@@ -1674,11 +1674,13 @@ export default {
       },
       importDialog: {
         title: '导入 OpenAI 账号',
-        info: '支持导入 Refresh Token 数组或 CPA 格式账号文件（单个对象或对象数组）。',
+        info: '支持导入单个或多个 JSON 文件，兼容 Refresh Token 数组、CPA 格式账号文件，以及 ATM 导出格式。',
         formatExample: '导入格式',
         selectFile: '选择文件',
-        clickToSelect: '点击选择 JSON 文件',
-        supportFormat: '支持 RT 数组 / CPA 单个对象 / CPA 对象数组',
+        clickToSelect: '点击选择一个或多个 JSON 文件',
+        supportFormat: '支持 RT 数组 / CPA 单个对象 / CPA 对象数组 / ATM 导出格式 / 多个 token_*.json',
+        selectedFiles: '已选择 {count} 个文件',
+        fileSummary: '{files} 个文件，载入 {valid} 个账号，跳过 {duplicates} 个重复项，忽略 {invalid} 个无效项',
         reselect: '重新选择',
         previewTitle: '预览（共 {count} 个账号）',
         resultTitle: '导入结果',
@@ -1794,7 +1796,8 @@ export default {
         deleteFailed: '删除失败: {error}',
         batchDeleteConfirm: '确定要删除选中的 {count} 个账号吗？',
         noSelection: '请先选择要操作的账号',
-        importSuccess: '成功导入 {count} 个账号'
+        importSuccess: '成功导入 {count} 个账号',
+        importQuotaRefreshSkipped: '已跳过 {count} 个新账号的自动配额刷新，请按需手动刷新'
       }
     },
     claude: {

@@ -1140,10 +1140,12 @@ const handleAccountsImported = async (result) => {
         const acc = accounts.value.find(a => a.id === id)
         return acc && acc.account_type !== 'api'
       })
-      if (oauthIds.length) {
+      if (oauthIds.length && result?.auto_refresh_quota !== false) {
         Promise.allSettled(oauthIds.map(id => handleRefreshQuota(id))).then(() => {
           refreshCodexPoolQuietly()
         })
+      } else if (oauthIds.length) {
+        window.$notify?.info($t('platform.openai.messages.importQuotaRefreshSkipped', { count: oauthIds.length }))
       }
     }
   }

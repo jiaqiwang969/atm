@@ -32,6 +32,7 @@
         ref="fileInputRef"
         type="file"
         accept=".json"
+        multiple
         class="hidden"
         @change="handleFileChange"
       />
@@ -55,11 +56,14 @@
       <div v-else class="space-y-4">
         <!-- 文件信息 -->
         <div class="flex items-center justify-between rounded-lg bg-surface-alt p-3">
-          <div class="flex items-center gap-2">
-            <svg class="h-5 w-5 text-accent" viewBox="0 0 24 24" fill="currentColor">
+          <div class="flex min-w-0 items-center gap-2">
+            <svg class="h-5 w-5 shrink-0 text-accent" viewBox="0 0 24 24" fill="currentColor">
               <path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/>
             </svg>
-            <span class="text-sm text-text">{{ fileName }}</span>
+            <div class="min-w-0">
+              <div class="truncate text-sm text-text">{{ fileName }}</div>
+              <div v-if="selectionSummary" class="truncate text-xs text-text-muted">{{ selectionSummary }}</div>
+            </div>
           </div>
           <button
             @click="clearFile"
@@ -232,34 +236,12 @@ const formatExampleJson = `// 格式 1：Refresh Token 数组
 ]`
 
 const fileName = ref('')
+const selectionSummary = ref('')
 const previewItems = ref([])
 const importResult = ref(null)
 const isImporting = ref(false)
 const error = ref('')
 const fileInputRef = ref(null)
-
-const isCpaObject = (item) => {
-  return item && typeof item === 'object' && typeof item.access_token === 'string'
-}
-
-const isAtmInternalObject = (item) => {
-  return item && typeof item === 'object' && item.token && typeof item.token.access_token === 'string'
-}
-
-const normalizeToCpa = (item) => {
-  if (isCpaObject(item)) return item
-  if (isAtmInternalObject(item)) {
-    if (item.account_type === 'api') return null
-    return {
-      email: item.email || '',
-      account_id: item.chatgpt_account_id || item.account_id || null,
-      access_token: item.token.access_token,
-      refresh_token: item.token.refresh_token || null,
-      id_token: item.token.id_token || null
-    }
-  }
-  return null
-}
 
 const handleClose = () => {
   if (isImporting.value) return
@@ -275,56 +257,45 @@ const selectFile = () => {
   fileInputRef.value?.click()
 }
 
+const getErrorMessage = (err) => {
+  if (typeof err === 'string') return err
+  if (err instanceof Error) return err.message
+  if (err && typeof err === 'object' && typeof err.message === 'string') return err.message
+  return String(err || '')
+}
+
+const applyPreview = (preview, files) => {
+  const selectedFiles = preview.selected_files || files.length
+  fileName.value = selectedFiles === 1
+    ? files[0].name
+    : $t('platform.openai.importDialog.selectedFiles', { count: selectedFiles })
+  selectionSummary.value = $t('platform.openai.importDialog.fileSummary', {
+    files: selectedFiles,
+    valid: preview.items.length,
+    duplicates: preview.skipped_duplicates,
+    invalid: preview.skipped_invalid
+  })
+  previewItems.value = preview.items
+  importResult.value = null
+  error.value = ''
+}
+
 const handleFileChange = async (event) => {
-  const file = event.target.files?.[0]
-  if (!file) return
+  const files = Array.from(event.target.files || [])
+  if (!files.length) return
 
   try {
-    const content = await file.text()
-    const data = JSON.parse(content)
-
-    const items = []
-
-    if (Array.isArray(data)) {
-      for (const entry of data) {
-        if (typeof entry === 'string' && entry.trim().length > 0) {
-          items.push({ type: 'rt', value: entry.trim() })
-        } else {
-          const normalized = normalizeToCpa(entry)
-          if (normalized) {
-            items.push({
-              type: 'cpa',
-              email: normalized.email || '',
-              data: normalized
-            })
-          }
-        }
-      }
-    } else {
-      const normalized = normalizeToCpa(data)
-      if (normalized) {
-        items.push({
-          type: 'cpa',
-          email: normalized.email || '',
-          data: normalized
-        })
-      } else if (typeof data === 'string' && data.trim().length > 0) {
-        items.push({ type: 'rt', value: data.trim() })
-      }
-    }
-
-    if (items.length === 0) {
-      error.value = $t('platform.openai.importDialog.emptyFile')
-      return
-    }
-
-    fileName.value = file.name
-    previewItems.value = items
-    importResult.value = null
-    error.value = ''
+    const payloads = await Promise.all(
+      files.map(async (file) => ({
+        name: file.name,
+        content: await file.text()
+      }))
+    )
+    const preview = await invoke('openai_preview_import_files', { files: payloads })
+    applyPreview(preview, files)
   } catch (err) {
     console.error('Failed to read file:', err)
-    error.value = err?.message || $t('platform.openai.importDialog.readError')
+    error.value = getErrorMessage(err) || $t('platform.openai.importDialog.readError')
   } finally {
     event.target.value = ''
   }
@@ -332,6 +303,7 @@ const handleFileChange = async (event) => {
 
 const clearFile = () => {
   fileName.value = ''
+  selectionSummary.value = ''
   previewItems.value = []
   importResult.value = null
   error.value = ''
@@ -342,50 +314,21 @@ const handleImport = async () => {
 
   error.value = ''
   isImporting.value = true
-  const results = []
-  const accountIds = []
-  let success_count = 0
-  let failed_count = 0
 
   try {
-    for (const item of previewItems.value) {
-      try {
-        let account
-        if (item.type === 'cpa') {
-          const d = item.data
-          account = await invoke('openai_import_account_direct', {
-            email: d.email,
-            accountId: d.account_id || null,
-            accessToken: d.access_token,
-            refreshToken: d.refresh_token || null,
-            idToken: d.id_token || null
-          })
-        } else {
-          account = await invoke('openai_add_account', { refreshToken: item.value })
-        }
-        results.push({ success: true, email: account?.email || item.email || '' })
-        if (account?.id) accountIds.push(account.id)
-        success_count++
-      } catch (err) {
-        const msg = err?.message || err || String(err)
-        results.push({ success: false, email: item.email || '', error: msg })
-        failed_count++
-      }
-    }
+    importResult.value = await invoke('openai_import_accounts_batch', {
+      items: previewItems.value
+    })
 
-    importResult.value = {
-      success_count,
-      failed_count,
-      total: previewItems.value.length,
-      results
-    }
-
-    if (success_count > 0) {
-      emit('imported', { ...importResult.value, accountIds })
+    if (importResult.value.success_count > 0) {
+      emit('imported', {
+        ...importResult.value,
+        auto_refresh_quota: previewItems.value.length <= 20
+      })
     }
   } catch (err) {
     console.error('Import error:', err)
-    error.value = err?.message || err || $t('platform.openai.importDialog.importFailed')
+    error.value = getErrorMessage(err) || $t('platform.openai.importDialog.importFailed')
   } finally {
     isImporting.value = false
   }
