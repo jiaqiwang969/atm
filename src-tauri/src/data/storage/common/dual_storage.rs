@@ -54,6 +54,10 @@ where
         self.local_storage.set_current_account_id(account_id).await
     }
 
+    pub async fn save_accounts_batch(&self, accounts: &[T]) -> Result<(), StorageError> {
+        self.local_storage.save_accounts_batch(accounts).await
+    }
+
     fn resolve_conflicts_impl(local: Vec<T>, remote: Vec<T>) -> Vec<T> {
         let local_map: HashMap<String, &T> =
             local.iter().map(|a| (a.id().to_string(), a)).collect();

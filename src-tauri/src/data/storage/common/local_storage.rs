@@ -1,5 +1,6 @@
 use super::traits::{AccountStorage, StorageError, SyncableAccount};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::marker::PhantomData;
 use std::path::PathBuf;
@@ -164,6 +165,44 @@ impl<T: SyncableAccount> GenericLocalStorage<T> {
     pub fn get_deletions(&self) -> Result<Vec<String>, StorageError> {
         let store = self.read_store()?;
         Ok(store.deletions.iter().map(|d| d.id.clone()).collect())
+    }
+
+    pub async fn save_accounts_batch(&self, accounts: &[T]) -> Result<(), StorageError> {
+        if accounts.is_empty() {
+            return Ok(());
+        }
+
+        let mut store = self.read_store()?;
+        let mut account_index = HashMap::with_capacity(store.accounts.len() + accounts.len());
+
+        for (index, account) in store.accounts.iter().enumerate() {
+            account_index.insert(account.id().to_string(), index);
+        }
+
+        for account in accounts {
+            let mut account = account.clone();
+            account.set_deleted(false);
+
+            if account.version() <= 0 {
+                account.set_version(store.next_version());
+            } else if account.version() > store.version {
+                store.version = account.version();
+            }
+
+            let account_id = account.id().to_string();
+
+            if let Some(existing_index) = account_index.get(&account_id).copied() {
+                store.accounts[existing_index] = account;
+            } else {
+                let insert_index = store.accounts.len();
+                store.accounts.push(account);
+                account_index.insert(account_id.clone(), insert_index);
+            }
+
+            store.deletions.retain(|deleted| deleted.id != account_id);
+        }
+
+        self.write_store(&store)
     }
 }
 

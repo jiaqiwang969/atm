@@ -602,6 +602,7 @@ pub fn run() {
             openai::openai_refresh_all_tokens,
             openai::openai_load_accounts_json,
             openai::openai_preview_import_files,
+            openai::openai_preview_import_paths,
             openai::openai_add_account,
             openai::openai_import_account_direct,
             openai::openai_import_accounts_batch,

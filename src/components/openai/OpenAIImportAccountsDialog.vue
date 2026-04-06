@@ -38,7 +38,7 @@
       />
 
       <!-- 文件选择 -->
-      <div v-if="!previewItems.length" class="form-group">
+      <div v-if="!previewTotal" class="form-group">
         <label class="label">{{ $t('platform.openai.importDialog.selectFile') }}</label>
         <div
           class="flex flex-col items-center justify-center gap-3 rounded-lg border-2 border-dashed border-border p-8 cursor-pointer hover:border-accent hover:bg-accent/5 transition-colors"
@@ -77,7 +77,10 @@
         <div class="rounded-lg border border-border">
           <div class="flex items-center justify-between border-b border-border px-4 py-2 bg-surface-alt">
             <span class="text-sm font-medium text-text">
-              {{ $t('platform.openai.importDialog.previewTitle', { count: previewItems.length }) }}
+              {{ $t('platform.openai.importDialog.previewTitle', { count: previewTotal }) }}
+            </span>
+            <span v-if="previewTruncated" class="text-xs text-text-muted">
+              {{ $t('platform.openai.importDialog.previewSampleNotice', { count: previewItems.length }) }}
             </span>
           </div>
           <div class="max-h-[300px] overflow-y-auto">
@@ -96,7 +99,30 @@
           </div>
         </div>
 
-        <!-- 导入进度 -->
+        <div v-if="isImporting && importProgress" class="rounded-lg border border-accent/20 bg-accent/5 p-4">
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-sm font-medium text-text">{{ $t('platform.openai.importDialog.progressTitle') }}</span>
+            <span class="text-xs text-text-muted">
+              {{ $t('platform.openai.importDialog.progressCount', {
+                processed: importProgress.processed,
+                total: importProgress.total
+              }) }}
+            </span>
+          </div>
+          <div class="mt-3 h-2 overflow-hidden rounded-full bg-border">
+            <div
+              class="h-full rounded-full bg-accent transition-[width] duration-200"
+              :style="{ width: importProgressPercent + '%' }"
+            ></div>
+          </div>
+          <div class="mt-3 text-xs text-text-muted">
+            {{ $t('platform.openai.importDialog.progressSummary', {
+              success: importProgress.success_count,
+              failed: importProgress.failed_count
+            }) }}
+          </div>
+        </div>
+
         <div v-if="importResult" class="rounded-lg border border-border p-4">
           <div class="flex items-center justify-between mb-3">
             <span class="text-sm font-medium text-text">{{ $t('platform.openai.importDialog.resultTitle') }}</span>
@@ -107,6 +133,12 @@
                 total: importResult.total
               }) }}
             </span>
+          </div>
+          <div v-if="importResult.result_sample_mode === 'failed'" class="mb-2 text-xs text-text-muted">
+            {{ $t('platform.openai.importDialog.resultSampleFailedOnly') }}
+          </div>
+          <div v-if="importResult.results_truncated" class="mb-2 text-xs text-warning">
+            {{ $t('platform.openai.importDialog.resultSampleTruncated', { count: importResult.results.length }) }}
           </div>
           <div class="max-h-[200px] overflow-y-auto space-y-1">
             <div
@@ -134,6 +166,9 @@
               <span v-if="result.error" class="text-danger truncate">{{ result.error }}</span>
             </div>
           </div>
+          <div v-if="!importResult.results.length" class="text-xs text-text-muted">
+            {{ $t('platform.openai.importDialog.resultNoDetails') }}
+          </div>
         </div>
       </div>
 
@@ -151,14 +186,14 @@
         {{ importResult ? $t('common.close') : $t('common.cancel') }}
       </button>
       <button
-        v-if="previewItems.length && !importResult"
+        v-if="previewTotal && !importResult"
         @click="handleImport"
         class="btn btn--primary"
         :disabled="isImporting"
       >
         <span class="relative inline-flex items-center justify-center">
           <span :style="{ visibility: isImporting ? 'hidden' : 'visible' }">
-            {{ $t('platform.openai.importDialog.import', { count: previewItems.length }) }}
+            {{ $t('platform.openai.importDialog.import', { count: previewTotal }) }}
           </span>
           <span v-if="isImporting" class="btn-spinner absolute inset-0 m-auto" aria-hidden="true"></span>
         </span>
@@ -186,7 +221,8 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { listen } from '@tauri-apps/api/event'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import BaseModal from '@/components/common/BaseModal.vue'
@@ -238,10 +274,20 @@ const formatExampleJson = `// 格式 1：Refresh Token 数组
 const fileName = ref('')
 const selectionSummary = ref('')
 const previewItems = ref([])
+const previewTotal = ref(0)
+const previewTruncated = ref(false)
+const importSessionId = ref('')
 const importResult = ref(null)
+const importProgress = ref(null)
 const isImporting = ref(false)
 const error = ref('')
 const fileInputRef = ref(null)
+let unlistenImportProgress = null
+
+const importProgressPercent = computed(() => {
+  if (!importProgress.value?.total) return 0
+  return Math.min(100, Math.round((importProgress.value.processed / importProgress.value.total) * 100))
+})
 
 const handleClose = () => {
   if (isImporting.value) return
@@ -253,8 +299,61 @@ const maskToken = (token) => {
   return token.slice(0, 6) + '...' + token.slice(-4)
 }
 
-const selectFile = () => {
-  fileInputRef.value?.click()
+const normalizeSelectedPaths = (selection) => {
+  if (!selection) return []
+  const entries = Array.isArray(selection) ? selection : [selection]
+  return entries
+    .map((entry) => {
+      if (typeof entry === 'string') return entry
+      if (entry && typeof entry === 'object' && typeof entry.path === 'string') return entry.path
+      return ''
+    })
+    .map(path => path.trim())
+    .filter(Boolean)
+}
+
+const getPathBasename = (path) => {
+  if (!path) return 'import.json'
+  const normalized = path.replace(/\\/g, '/')
+  const segments = normalized.split('/')
+  return segments[segments.length - 1] || 'import.json'
+}
+
+const previewSelectedPaths = async (paths) => {
+  const preview = await invoke('openai_preview_import_paths', { paths })
+  applyPreview(preview, paths.map(path => ({ name: getPathBasename(path) })))
+}
+
+const selectFile = async () => {
+  error.value = ''
+  let paths = []
+
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const selection = await open({
+      multiple: true,
+      filters: [
+        {
+          name: 'JSON',
+          extensions: ['json']
+        }
+      ]
+    })
+    paths = normalizeSelectedPaths(selection)
+  } catch (err) {
+    console.error('Failed to open native file dialog:', err)
+    fileInputRef.value?.click()
+    return
+  }
+
+  if (!paths.length) return
+
+  try {
+    await previewSelectedPaths(paths)
+  } catch (err) {
+    console.error('Failed to preview selected files:', err)
+    error.value = getErrorMessage(err) || $t('platform.openai.importDialog.readError')
+  }
 }
 
 const getErrorMessage = (err) => {
@@ -264,19 +363,46 @@ const getErrorMessage = (err) => {
   return String(err || '')
 }
 
+const normalizeImportProgress = (payload) => {
+  if (!payload || typeof payload !== 'object') {
+    return {
+      session_id: '',
+      processed: 0,
+      total: 0,
+      success_count: 0,
+      failed_count: 0,
+      done: false
+    }
+  }
+
+  return {
+    session_id: payload.session_id || payload.sessionId || '',
+    processed: Number(payload.processed) || 0,
+    total: Number(payload.total) || 0,
+    success_count: Number(payload.success_count ?? payload.successCount) || 0,
+    failed_count: Number(payload.failed_count ?? payload.failedCount) || 0,
+    done: !!payload.done
+  }
+}
+
 const applyPreview = (preview, files) => {
   const selectedFiles = preview.selected_files || files.length
+  const validCount = preview.total_items || preview.items.length
   fileName.value = selectedFiles === 1
     ? files[0].name
     : $t('platform.openai.importDialog.selectedFiles', { count: selectedFiles })
   selectionSummary.value = $t('platform.openai.importDialog.fileSummary', {
     files: selectedFiles,
-    valid: preview.items.length,
+    valid: validCount,
     duplicates: preview.skipped_duplicates,
     invalid: preview.skipped_invalid
   })
-  previewItems.value = preview.items
+  previewItems.value = preview.items || []
+  previewTotal.value = validCount
+  previewTruncated.value = !!preview.preview_truncated
+  importSessionId.value = preview.session_id || ''
   importResult.value = null
+  importProgress.value = null
   error.value = ''
 }
 
@@ -305,25 +431,42 @@ const clearFile = () => {
   fileName.value = ''
   selectionSummary.value = ''
   previewItems.value = []
+  previewTotal.value = 0
+  previewTruncated.value = false
+  importSessionId.value = ''
   importResult.value = null
+  importProgress.value = null
   error.value = ''
 }
 
 const handleImport = async () => {
-  if (!previewItems.value.length || isImporting.value) return
+  if (!previewTotal.value || isImporting.value) return
 
   error.value = ''
   isImporting.value = true
+  importProgress.value = {
+    processed: 0,
+    total: previewTotal.value,
+    success_count: 0,
+    failed_count: 0
+  }
 
   try {
-    importResult.value = await invoke('openai_import_accounts_batch', {
-      items: previewItems.value
-    })
+    const payload = importSessionId.value
+      ? { sessionId: importSessionId.value }
+      : { items: previewItems.value }
+    importResult.value = await invoke('openai_import_accounts_batch', payload)
+    importProgress.value = {
+      processed: importResult.value.total,
+      total: importResult.value.total,
+      success_count: importResult.value.success_count,
+      failed_count: importResult.value.failed_count
+    }
 
     if (importResult.value.success_count > 0) {
       emit('imported', {
         ...importResult.value,
-        auto_refresh_quota: previewItems.value.length <= 20
+        auto_refresh_quota: previewTotal.value <= 20
       })
     }
   } catch (err) {
@@ -333,6 +476,23 @@ const handleImport = async () => {
     isImporting.value = false
   }
 }
+
+onMounted(async () => {
+  unlistenImportProgress = await listen('openai-import-progress', (event) => {
+    const payload = normalizeImportProgress(event.payload)
+    if (!payload.session_id || payload.session_id !== importSessionId.value) {
+      return
+    }
+    importProgress.value = payload
+  })
+})
+
+onBeforeUnmount(() => {
+  if (typeof unlistenImportProgress === 'function') {
+    unlistenImportProgress()
+    unlistenImportProgress = null
+  }
+})
 </script>
 
 <style scoped>

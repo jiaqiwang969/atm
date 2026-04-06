@@ -8,6 +8,7 @@
     "core:event:allow-listen",
     "core:event:allow-emit",
     "shell:allow-open",
+    "dialog:allow-open",
     "dialog:allow-save",
     "fs:allow-write-text-file",
     "fs:allow-write-file",
@@ -19,4 +20,3 @@
     "global-shortcut:allow-is-registered"
   ]
 }
-

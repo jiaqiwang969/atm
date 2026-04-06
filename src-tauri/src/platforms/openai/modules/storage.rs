@@ -56,6 +56,17 @@ pub async fn save_account(app_handle: &tauri::AppHandle, account: &Account) -> R
         .map_err(|e| format!("Failed to save account: {}", e))
 }
 
+pub async fn save_accounts_batch(
+    app_handle: &tauri::AppHandle,
+    accounts: &[Account],
+) -> Result<(), String> {
+    let manager = get_storage_manager(app_handle).await?;
+    manager
+        .save_accounts_batch(accounts)
+        .await
+        .map_err(|e| format!("Failed to save accounts batch: {}", e))
+}
+
 pub async fn delete_account(
     app_handle: &tauri::AppHandle,
     account_id: &str,

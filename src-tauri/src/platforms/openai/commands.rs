@@ -1,12 +1,112 @@
 use std::collections::HashMap;
 use std::fs;
-use tauri::{AppHandle, Manager, State};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use base64::Engine as _;
 
 use crate::AppState;
 use crate::platforms::openai::models::{Account, OpenAIAuthUrlResult, OpenAITokenInfo, TokenData};
 use crate::platforms::openai::modules::{account as account_module, oauth, oauth_server, storage};
+
+const OPENAI_IMPORT_PREVIEW_LIMIT: usize = 80;
+const OPENAI_IMPORT_RESULT_LIMIT: usize = 200;
+const OPENAI_IMPORT_PROGRESS_EVENT: &str = "openai-import-progress";
+const OPENAI_IMPORT_PROGRESS_EMIT_INTERVAL: usize = 20;
+const OPENAI_IMPORT_SAVE_BATCH_SIZE: usize = 200;
+const OPENAI_IMPORT_SESSION_TTL_SECS: i64 = 3600;
+
+static OPENAI_IMPORT_SESSIONS: OnceLock<StdMutex<HashMap<String, OpenAIImportSession>>> =
+    OnceLock::new();
+
+#[derive(Clone)]
+struct OpenAIImportSession {
+    items: Vec<OpenAIImportItem>,
+    created_at: i64,
+}
+
+#[derive(Clone)]
+struct PreparedOpenAIImport {
+    skipped_duplicates: usize,
+    skipped_invalid: usize,
+    items: Vec<OpenAIImportItem>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct OpenAIImportProgressPayload {
+    session_id: String,
+    processed: usize,
+    total: usize,
+    success_count: usize,
+    failed_count: usize,
+    done: bool,
+}
+
+fn import_sessions() -> &'static StdMutex<HashMap<String, OpenAIImportSession>> {
+    OPENAI_IMPORT_SESSIONS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn now_unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn prune_import_sessions(sessions: &mut HashMap<String, OpenAIImportSession>) {
+    let now = now_unix_timestamp();
+    sessions.retain(|_, session| now - session.created_at <= OPENAI_IMPORT_SESSION_TTL_SECS);
+}
+
+fn create_import_session(items: Vec<OpenAIImportItem>) -> String {
+    let session_id = format!("openai-import-{}-{}", now_unix_nanos(), items.len());
+    let mut sessions = import_sessions().lock().unwrap();
+    prune_import_sessions(&mut sessions);
+    sessions.insert(
+        session_id.clone(),
+        OpenAIImportSession {
+            items,
+            created_at: now_unix_timestamp(),
+        },
+    );
+    session_id
+}
+
+fn take_import_session(session_id: &str) -> Option<Vec<OpenAIImportItem>> {
+    let mut sessions = import_sessions().lock().unwrap();
+    prune_import_sessions(&mut sessions);
+    sessions.remove(session_id).map(|session| session.items)
+}
+
+fn emit_import_progress(
+    app: &AppHandle,
+    session_id: &str,
+    processed: usize,
+    total: usize,
+    success_count: usize,
+    failed_count: usize,
+    done: bool,
+) {
+    let _ = app.emit(
+        OPENAI_IMPORT_PROGRESS_EVENT,
+        OpenAIImportProgressPayload {
+            session_id: session_id.to_string(),
+            processed,
+            total,
+            success_count,
+            failed_count,
+            done,
+        },
+    );
+}
 
 #[tauri::command]
 pub async fn openai_generate_auth_url(
@@ -390,6 +490,9 @@ pub struct OpenAIImportPreview {
     selected_files: usize,
     skipped_duplicates: usize,
     skipped_invalid: usize,
+    total_items: usize,
+    session_id: String,
+    preview_truncated: bool,
     items: Vec<OpenAIImportItem>,
 }
 
@@ -407,6 +510,9 @@ pub struct OpenAIBatchImportResult {
     total: usize,
     results: Vec<OpenAIImportResultItem>,
     account_ids: Vec<String>,
+    result_sample_mode: String,
+    results_truncated: bool,
+    session_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -492,11 +598,7 @@ fn import_item_key(item: &OpenAIImportItem) -> String {
             ..
         } => {
             let email = email.trim().to_lowercase();
-            let account_id = account_id
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
+            let account_id = account_id.as_deref().unwrap_or("").trim().to_lowercase();
 
             if !email.is_empty() || !account_id.is_empty() {
                 format!("cpa::{email}::{account_id}")
@@ -535,7 +637,11 @@ fn import_item_sort_key(item: &OpenAIImportItem) -> (u8, String, String) {
         OpenAIImportItem::Rt { value, source_name } => (
             1,
             source_name.to_lowercase(),
-            format!("{}::{}", value.len(), &value.chars().take(8).collect::<String>()),
+            format!(
+                "{}::{}",
+                value.len(),
+                &value.chars().take(8).collect::<String>()
+            ),
         ),
     }
 }
@@ -543,9 +649,7 @@ fn import_item_sort_key(item: &OpenAIImportItem) -> (u8, String, String) {
 fn import_item_display_name(item: &OpenAIImportItem) -> String {
     match item {
         OpenAIImportItem::Cpa {
-            email,
-            source_name,
-            ..
+            email, source_name, ..
         } => {
             if email.trim().is_empty() {
                 source_name.clone()
@@ -557,8 +661,154 @@ fn import_item_display_name(item: &OpenAIImportItem) -> String {
     }
 }
 
+fn preview_import_sources(
+    files: Vec<OpenAIImportSourceFile>,
+) -> Result<PreparedOpenAIImport, String> {
+    if files.is_empty() {
+        return Err("No files selected".to_string());
+    }
+
+    let mut skipped_duplicates = 0usize;
+    let mut skipped_invalid = 0usize;
+    let mut cpa_items: HashMap<String, ScoredImportCandidate> = HashMap::new();
+    let mut rt_items: HashMap<String, OpenAIImportItem> = HashMap::new();
+
+    for file in &files {
+        let source_name = file.name.trim();
+        let source_name = if source_name.is_empty() {
+            "import.json"
+        } else {
+            source_name
+        };
+
+        let content = file
+            .content
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&file.content);
+        let json: serde_json::Value = match serde_json::from_str(content) {
+            Ok(value) => value,
+            Err(_) => {
+                skipped_invalid += 1;
+                continue;
+            }
+        };
+
+        let mut candidates = Vec::new();
+        match &json {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    match item {
+                        serde_json::Value::String(value) => {
+                            if let Some(candidate) =
+                                normalize_refresh_token_item(value, source_name)
+                            {
+                                candidates.push(candidate);
+                            } else {
+                                skipped_invalid += 1;
+                            }
+                        }
+                        other => {
+                            if let Some(candidate) = normalize_import_candidate(other, source_name)
+                            {
+                                let key = import_item_key(&candidate.item);
+                                match cpa_items.get_mut(&key) {
+                                    Some(existing) => {
+                                        skipped_duplicates += 1;
+                                        if compare_candidate_recency(&candidate, existing).is_gt() {
+                                            *existing = candidate;
+                                        }
+                                    }
+                                    None => {
+                                        cpa_items.insert(key, candidate);
+                                    }
+                                }
+                            } else {
+                                skipped_invalid += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            serde_json::Value::String(value) => {
+                if let Some(candidate) = normalize_refresh_token_item(value, source_name) {
+                    candidates.push(candidate);
+                } else {
+                    skipped_invalid += 1;
+                }
+            }
+            other => {
+                if let Some(candidate) = normalize_import_candidate(other, source_name) {
+                    let key = import_item_key(&candidate.item);
+                    match cpa_items.get_mut(&key) {
+                        Some(existing) => {
+                            skipped_duplicates += 1;
+                            if compare_candidate_recency(&candidate, existing).is_gt() {
+                                *existing = candidate;
+                            }
+                        }
+                        None => {
+                            cpa_items.insert(key, candidate);
+                        }
+                    }
+                } else {
+                    skipped_invalid += 1;
+                }
+            }
+        }
+
+        for candidate in candidates {
+            let key = import_item_key(&candidate);
+            if rt_items.insert(key, candidate).is_some() {
+                skipped_duplicates += 1;
+            }
+        }
+    }
+
+    let mut items = cpa_items
+        .into_values()
+        .map(|candidate| candidate.item)
+        .collect::<Vec<_>>();
+    items.extend(rt_items.into_values());
+    items.sort_by_key(import_item_sort_key);
+
+    if items.is_empty() {
+        return Err("No valid account data found in selected files".to_string());
+    }
+
+    Ok(PreparedOpenAIImport {
+        skipped_duplicates,
+        skipped_invalid,
+        items,
+    })
+}
+
+fn create_import_preview(
+    selected_files: usize,
+    prepared: PreparedOpenAIImport,
+) -> OpenAIImportPreview {
+    let total_items = prepared.items.len();
+    let preview_truncated = total_items > OPENAI_IMPORT_PREVIEW_LIMIT;
+    let preview_items = prepared
+        .items
+        .iter()
+        .take(OPENAI_IMPORT_PREVIEW_LIMIT)
+        .cloned()
+        .collect::<Vec<_>>();
+    let session_id = create_import_session(prepared.items);
+
+    OpenAIImportPreview {
+        selected_files,
+        skipped_duplicates: prepared.skipped_duplicates,
+        skipped_invalid: prepared.skipped_invalid,
+        total_items,
+        session_id,
+        preview_truncated,
+        items: preview_items,
+    }
+}
+
 async fn openai_add_account_internal(
-    app: &AppHandle,
+    _app: &AppHandle,
     refresh_token: String,
     existing_accounts: &mut Vec<Account>,
 ) -> Result<Account, String> {
@@ -642,14 +892,13 @@ async fn openai_add_account_internal(
     );
     account.openai_auth_json = openai_auth_json;
 
-    storage::save_account(app, &account).await?;
     existing_accounts.push(account.clone());
 
     Ok(account)
 }
 
 async fn openai_import_account_direct_internal(
-    app: &AppHandle,
+    _app: &AppHandle,
     email: String,
     account_id: Option<String>,
     access_token: String,
@@ -698,145 +947,117 @@ async fn openai_import_account_direct_internal(
     );
     account.openai_auth_json = openai_auth_json;
 
-    storage::save_account(app, &account).await?;
     existing_accounts.push(account.clone());
 
     Ok(account)
+}
+
+async fn flush_import_accounts(
+    app: &AppHandle,
+    pending_accounts: &mut Vec<Account>,
+) -> Result<(), String> {
+    if pending_accounts.is_empty() {
+        return Ok(());
+    }
+
+    storage::save_accounts_batch(app, pending_accounts).await?;
+    pending_accounts.clear();
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn openai_preview_import_files(
     files: Vec<OpenAIImportSourceFile>,
 ) -> Result<OpenAIImportPreview, String> {
-    if files.is_empty() {
+    let selected_files = files.len();
+    let prepared = preview_import_sources(files)?;
+    Ok(create_import_preview(selected_files, prepared))
+}
+
+#[tauri::command]
+pub async fn openai_preview_import_paths(
+    paths: Vec<String>,
+) -> Result<OpenAIImportPreview, String> {
+    if paths.is_empty() {
         return Err("No files selected".to_string());
     }
 
-    let mut skipped_duplicates = 0usize;
-    let mut skipped_invalid = 0usize;
-    let mut cpa_items: HashMap<String, ScoredImportCandidate> = HashMap::new();
-    let mut rt_items: HashMap<String, OpenAIImportItem> = HashMap::new();
-
-    for file in &files {
-        let source_name = file.name.trim();
-        let source_name = if source_name.is_empty() {
-            "import.json"
-        } else {
-            source_name
-        };
-
-        let json: serde_json::Value = match serde_json::from_str(&file.content) {
-            Ok(value) => value,
-            Err(_) => {
-                skipped_invalid += 1;
-                continue;
-            }
-        };
-
-        let mut candidates = Vec::new();
-        match &json {
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    match item {
-                        serde_json::Value::String(value) => {
-                            if let Some(candidate) = normalize_refresh_token_item(value, source_name)
-                            {
-                                candidates.push(candidate);
-                            } else {
-                                skipped_invalid += 1;
-                            }
-                        }
-                        other => {
-                            if let Some(candidate) = normalize_import_candidate(other, source_name) {
-                                let key = import_item_key(&candidate.item);
-                                match cpa_items.get_mut(&key) {
-                                    Some(existing) => {
-                                        skipped_duplicates += 1;
-                                        if compare_candidate_recency(&candidate, existing).is_gt() {
-                                            *existing = candidate;
-                                        }
-                                    }
-                                    None => {
-                                        cpa_items.insert(key, candidate);
-                                    }
-                                }
-                            } else {
-                                skipped_invalid += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            serde_json::Value::String(value) => {
-                if let Some(candidate) = normalize_refresh_token_item(value, source_name) {
-                    candidates.push(candidate);
-                } else {
-                    skipped_invalid += 1;
-                }
-            }
-            other => {
-                if let Some(candidate) = normalize_import_candidate(other, source_name) {
-                    let key = import_item_key(&candidate.item);
-                    match cpa_items.get_mut(&key) {
-                        Some(existing) => {
-                            skipped_duplicates += 1;
-                            if compare_candidate_recency(&candidate, existing).is_gt() {
-                                *existing = candidate;
-                            }
-                        }
-                        None => {
-                            cpa_items.insert(key, candidate);
-                        }
-                    }
-                } else {
-                    skipped_invalid += 1;
-                }
-            }
+    let mut files = Vec::with_capacity(paths.len());
+    for raw_path in paths {
+        let path = raw_path.trim();
+        if path.is_empty() {
+            continue;
         }
 
-        for candidate in candidates {
-            let key = import_item_key(&candidate);
-            if rt_items.insert(key, candidate).is_some() {
-                skipped_duplicates += 1;
-            }
-        }
+        let source_name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("import.json")
+            .to_string();
+
+        let content = fs::read_to_string(path)
+            .map_err(|error| format!("Failed to read {}: {}", source_name, error))?;
+        files.push(OpenAIImportSourceFile {
+            name: source_name,
+            content,
+        });
     }
 
-    let mut items = cpa_items
-        .into_values()
-        .map(|candidate| candidate.item)
-        .collect::<Vec<_>>();
-    items.extend(rt_items.into_values());
-    items.sort_by_key(import_item_sort_key);
-
-    if items.is_empty() {
-        return Err("No valid account data found in selected files".to_string());
-    }
-
-    Ok(OpenAIImportPreview {
-        selected_files: files.len(),
-        skipped_duplicates,
-        skipped_invalid,
-        items,
-    })
+    let selected_files = files.len();
+    let prepared = preview_import_sources(files)?;
+    Ok(create_import_preview(selected_files, prepared))
 }
 
 #[tauri::command]
 pub async fn openai_import_accounts_batch(
     app: AppHandle,
-    items: Vec<OpenAIImportItem>,
+    session_id: Option<String>,
+    items: Option<Vec<OpenAIImportItem>>,
 ) -> Result<OpenAIBatchImportResult, String> {
+    let session_id = session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let items = if let Some(ref active_session_id) = session_id {
+        take_import_session(active_session_id)
+            .ok_or_else(|| "Import session expired or not found".to_string())?
+    } else {
+        items.unwrap_or_default()
+    };
+
     if items.is_empty() {
         return Err("No accounts to import".to_string());
     }
 
+    let total = items.len();
     let mut existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
-    let mut results = Vec::with_capacity(items.len());
+    let mut results = Vec::new();
     let mut account_ids = Vec::new();
+    let mut pending_accounts = Vec::new();
     let mut success_count = 0usize;
     let mut failed_count = 0usize;
+    let result_sample_mode = if total > OPENAI_IMPORT_RESULT_LIMIT {
+        "failed".to_string()
+    } else {
+        "all".to_string()
+    };
+    let mut results_truncated = false;
 
-    for item in items {
+    if let Some(ref active_session_id) = session_id {
+        emit_import_progress(
+            &app,
+            active_session_id,
+            0,
+            total,
+            success_count,
+            failed_count,
+            false,
+        );
+    }
+
+    for (index, item) in items.into_iter().enumerate() {
         let label = import_item_display_name(&item);
         let result = match item {
             OpenAIImportItem::Rt { value, .. } => {
@@ -866,30 +1087,68 @@ pub async fn openai_import_accounts_batch(
         match result {
             Ok(account) => {
                 account_ids.push(account.id.clone());
-                results.push(OpenAIImportResultItem {
-                    success: true,
-                    email: account.email,
-                    error: None,
-                });
+                pending_accounts.push(account.clone());
+                if result_sample_mode == "all" {
+                    if results.len() < OPENAI_IMPORT_RESULT_LIMIT {
+                        results.push(OpenAIImportResultItem {
+                            success: true,
+                            email: account.email,
+                            error: None,
+                        });
+                    } else {
+                        results_truncated = true;
+                    }
+                }
                 success_count += 1;
             }
             Err(error) => {
-                results.push(OpenAIImportResultItem {
-                    success: false,
-                    email: label,
-                    error: Some(error),
-                });
+                if results.len() < OPENAI_IMPORT_RESULT_LIMIT {
+                    results.push(OpenAIImportResultItem {
+                        success: false,
+                        email: label,
+                        error: Some(error),
+                    });
+                } else {
+                    results_truncated = true;
+                }
                 failed_count += 1;
+            }
+        }
+
+        let processed = index + 1;
+
+        if pending_accounts.len() >= OPENAI_IMPORT_SAVE_BATCH_SIZE || processed == total {
+            flush_import_accounts(&app, &mut pending_accounts).await?;
+        }
+
+        if let Some(ref active_session_id) = session_id {
+            let should_emit =
+                processed == total || processed % OPENAI_IMPORT_PROGRESS_EMIT_INTERVAL == 0;
+            if should_emit {
+                emit_import_progress(
+                    &app,
+                    active_session_id,
+                    processed,
+                    total,
+                    success_count,
+                    failed_count,
+                    processed == total,
+                );
             }
         }
     }
 
+    flush_import_accounts(&app, &mut pending_accounts).await?;
+
     Ok(OpenAIBatchImportResult {
         success_count,
         failed_count,
-        total: success_count + failed_count,
+        total,
         results,
         account_ids,
+        result_sample_mode,
+        results_truncated,
+        session_id,
     })
 }
 
@@ -897,7 +1156,9 @@ pub async fn openai_import_accounts_batch(
 #[tauri::command]
 pub async fn openai_add_account(app: AppHandle, refresh_token: String) -> Result<Account, String> {
     let mut existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
-    openai_add_account_internal(&app, refresh_token, &mut existing_accounts).await
+    let account = openai_add_account_internal(&app, refresh_token, &mut existing_accounts).await?;
+    storage::save_account(&app, &account).await?;
+    Ok(account)
 }
 
 /// 从 JWT 的 payload 中解析 exp 字段
@@ -921,7 +1182,7 @@ pub async fn openai_import_account_direct(
     id_token: Option<String>,
 ) -> Result<Account, String> {
     let mut existing_accounts = storage::list_accounts(&app).await.unwrap_or_default();
-    openai_import_account_direct_internal(
+    let account = openai_import_account_direct_internal(
         &app,
         email,
         account_id,
@@ -930,7 +1191,9 @@ pub async fn openai_import_account_direct(
         id_token,
         &mut existing_accounts,
     )
-    .await
+    .await?;
+    storage::save_account(&app, &account).await?;
+    Ok(account)
 }
 
 /// 添加 API 类型账号
