@@ -1,0 +1,17 @@
+# Put the real file at ~/.atm/codex-private.toml.
+# This example is safe to keep in the repository.
+
+[relay]
+public_base_url = "https://relay.example.com/v1"
+host = "user@relay-host"
+remote_port = 19090
+local_port = 8766
+
+[[team_profiles]]
+name = "Example Member"
+member_code = "example"
+role_title = "Team Role"
+persona_summary = "Replace this with your own member summary."
+color = "#2563eb"
+api_key = "sk-team-example-12345678"
+sort_order = 1

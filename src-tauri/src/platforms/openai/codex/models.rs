@@ -284,6 +284,30 @@ pub struct RequestLog {
     pub error_message: Option<String>,
     #[serde(default)]
     pub request_duration_ms: Option<i64>,
+    #[serde(default)]
+    pub request_path: Option<String>,
+    #[serde(default)]
+    pub upstream_path: Option<String>,
+    #[serde(default)]
+    pub upstream_status_code: Option<u16>,
+    #[serde(default)]
+    pub upstream_request_id: Option<String>,
+    #[serde(default)]
+    pub upstream_cf_ray: Option<String>,
+    #[serde(default)]
+    pub gateway_profile_id: Option<String>,
+    #[serde(default)]
+    pub gateway_profile_name: Option<String>,
+    #[serde(default)]
+    pub member_code: Option<String>,
+    #[serde(default)]
+    pub role_title: Option<String>,
+    #[serde(default)]
+    pub display_label: Option<String>,
+    #[serde(default)]
+    pub api_key_suffix: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 /// Token 统计数据
@@ -331,8 +355,20 @@ pub struct DailyStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberDailyStatsSeries {
+    pub member_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub stats: Vec<DailyStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyStatsResponse {
     pub stats: Vec<DailyStats>,
+    #[serde(default)]
+    pub series: Vec<MemberDailyStatsSeries>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +390,8 @@ pub struct LogQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub member_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

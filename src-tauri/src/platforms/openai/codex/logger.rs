@@ -266,6 +266,12 @@ fn matches_query(log: &RequestLog, query: &LogQuery) -> bool {
             return false;
         }
     }
+    if let Some(member_code) = &query.member_code {
+        if !member_code.trim().is_empty() && log.member_code.as_deref() != Some(member_code.trim())
+        {
+            return false;
+        }
+    }
 
     true
 }

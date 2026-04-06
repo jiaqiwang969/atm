@@ -39,23 +39,36 @@
       </div>
     </template>
 
-    <div class="h-[80vh] overflow-hidden">
-      <div v-if="activeTab === 'overview'" class="h-full space-y-4 p-1">
-        <div class="grid gap-4 md:grid-cols-2">
+    <div :class="activeTab === 'overview' ? 'max-h-[80vh] overflow-y-auto pr-1' : 'h-[80vh] overflow-hidden'">
+      <div v-if="activeTab === 'overview'" class="space-y-4 p-1">
+        <div class="grid gap-4 md:grid-cols-3">
           <div class="space-y-2 rounded-lg border border-border p-3">
-            <label class="label mb-0">{{ $t('platform.openai.codexDialog.serverUrl') }}</label>
+            <label class="label mb-0">{{ $t('platform.openai.codexDialog.accessBaseUrl') }}</label>
             <div class="flex gap-2">
-              <input class="input font-mono" :value="accessConfig.serverUrl" readonly />
+              <input class="input font-mono" :value="accessConfig.baseUrl" readonly />
               <button
                 class="btn btn--icon btn--ghost !h-[34px] !w-[34px] shrink-0"
                 v-tooltip="$t('common.copy')"
-                @click="copyText(accessConfig.serverUrl)"
+                @click="copyText(accessConfig.baseUrl)"
               >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                   <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
                 </svg>
               </button>
+            </div>
+          </div>
+
+          <div class="space-y-2 rounded-lg border border-border p-3">
+            <label class="label mb-0">{{ $t('platform.openai.codexDialog.publicBaseUrl') }}</label>
+            <input
+              v-model="publicBaseUrlInput"
+              type="text"
+              class="input font-mono"
+              :placeholder="$t('platform.openai.codexDialog.publicBaseUrlPlaceholder')"
+            />
+            <div class="text-[12px] text-text-muted">
+              {{ $t('platform.openai.codexDialog.publicBaseUrlHint', { localUrl: accessConfig.localBaseUrl }) }}
             </div>
           </div>
 
@@ -108,8 +121,360 @@
           </div>
         </div>
 
+        <div class="rounded-lg border border-border p-3">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="space-y-1">
+              <div class="label mb-0">{{ $t('platform.openai.codexDialog.relayTitle') }}</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span :class="['badge badge--sm', getRelayBadgeClass()]">{{ getRelayStatusText() }}</span>
+                <span class="text-[12px] text-text-muted">{{ $t('platform.openai.codexDialog.relayDescription') }}</span>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button class="btn btn--secondary btn--sm" :disabled="isRefreshingRelay" @click="refreshRelayHealth">
+                <span v-if="isRefreshingRelay" class="btn-spinner" aria-hidden="true"></span>
+                {{ $t('platform.openai.codexDialog.relayCheckNow') }}
+              </button>
+              <button class="btn btn--secondary btn--sm" :disabled="isRepairingRelay" @click="repairRelayHealth">
+                <span v-if="isRepairingRelay" class="btn-spinner" aria-hidden="true"></span>
+                {{ $t('platform.openai.codexDialog.relayRepairNow') }}
+              </button>
+            </div>
+          </div>
+
+          <div class="mt-3 grid gap-3 md:grid-cols-2">
+            <div class="rounded-lg border border-border/60 bg-muted/10 p-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-[12px] text-text-muted">{{ $t('platform.openai.codexDialog.relayLocalEndpoint') }}</div>
+                <span :class="['badge badge--sm', relayHealth.local?.healthy ? 'badge--success-tech' : 'badge--danger-tech']">
+                  {{ relayHealth.local?.healthy ? $t('platform.openai.codexDialog.relayLayerHealthy') : $t('platform.openai.codexDialog.relayLayerUnknown') }}
+                </span>
+              </div>
+              <div class="mt-2 break-all font-mono text-[12px]">{{ accessConfig.localBaseUrl }}</div>
+              <div class="mt-2 text-[12px]" :class="relayHealth.local?.healthy ? 'text-success' : 'text-danger'">
+                {{ getRelayLayerSummary(relayHealth.local) }}
+              </div>
+              <div class="mt-1 text-[11px] text-text-muted">
+                {{ getRelayLayerMeta(relayHealth.local) }}
+              </div>
+            </div>
+
+            <div class="rounded-lg border border-border/60 bg-muted/10 p-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-[12px] text-text-muted">{{ $t('platform.openai.codexDialog.relayPublicEndpoint') }}</div>
+                <span :class="['badge badge--sm', relayHealth.public?.healthy ? 'badge--success-tech' : 'badge--warning-tech']">
+                  {{ relayHealth.public?.healthy ? $t('platform.openai.codexDialog.relayLayerHealthy') : $t('platform.openai.codexDialog.relayLayerUnknown') }}
+                </span>
+              </div>
+              <div class="mt-2 break-all font-mono text-[12px]">{{ accessConfig.publicBaseUrl || $t('platform.openai.codexDialog.relayUnavailable') }}</div>
+              <div class="mt-2 text-[12px]" :class="relayHealth.public?.healthy ? 'text-success' : 'text-warning'">
+                {{ getRelayLayerSummary(relayHealth.public) }}
+              </div>
+              <div class="mt-1 text-[11px] text-text-muted">
+                {{ getRelayLayerMeta(relayHealth.public) }}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-lg border border-border p-3">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfilesTitle') }}</div>
+                <span class="badge badge--sm badge--success-tech">
+                  {{ $t('platform.openai.codexDialog.gatewayProfilesCount', { enabled: enabledGatewayProfileCount, total: visibleGatewayProfiles.length }) }}
+                </span>
+              </div>
+              <div class="text-[12px] text-text-muted">
+                {{ $t('platform.openai.codexDialog.gatewayProfilesHint') }}
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button class="btn btn--ghost btn--sm" @click="isGatewayProfilesExpanded = !isGatewayProfilesExpanded">
+                {{ isGatewayProfilesExpanded ? $t('platform.openai.codexDialog.gatewayProfilesCollapse') : $t('platform.openai.codexDialog.gatewayProfilesExpand') }}
+              </button>
+              <button
+                class="btn btn--secondary btn--sm"
+                :disabled="isImportingGatewayProfiles"
+                @click="importGatewayProfilesFromTeamTemplate"
+              >
+                <span v-if="isImportingGatewayProfiles" class="btn-spinner" aria-hidden="true"></span>
+                {{ $t('platform.openai.codexDialog.gatewayProfileImportTemplate') }}
+              </button>
+              <button
+                class="btn btn--secondary btn--sm"
+                :disabled="isExportingGatewayProfiles || memberScopeProfiles.length === 0"
+                @click="exportGatewayProfilesAsTxt"
+              >
+                <span v-if="isExportingGatewayProfiles" class="btn-spinner" aria-hidden="true"></span>
+                {{ $t('platform.openai.codexDialog.gatewayProfileExportTxt') }}
+              </button>
+              <button class="btn btn--primary btn--sm" @click="openCreateGatewayProfile">
+                {{ $t('platform.openai.codexDialog.gatewayProfileAdd') }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="!isGatewayProfilesExpanded && !gatewayProfileDraft"
+            class="mt-4 rounded-lg border border-dashed border-border/70 bg-muted/10 px-4 py-3"
+          >
+            <div class="text-[12px] text-text-muted">
+              {{
+                visibleGatewayProfiles.length === 0
+                  ? $t('platform.openai.codexDialog.gatewayProfilesEmptyHint')
+                  : $t('platform.openai.codexDialog.gatewayProfilesHiddenSummary', {
+                    enabled: enabledGatewayProfileCount,
+                    total: visibleGatewayProfiles.length
+                  })
+              }}
+            </div>
+          </div>
+
+          <div
+            v-else
+            :class="[
+              'mt-4 grid gap-4',
+              isGatewayProfilesExpanded ? 'lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]' : 'lg:grid-cols-1'
+            ]"
+          >
+            <div v-if="gatewayProfileDraft" class="rounded-lg border border-border/60 bg-muted/10 p-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-[13px] font-semibold">
+                  {{ editingGatewayProfileId ? $t('common.edit') : $t('platform.openai.codexDialog.gatewayProfileAdd') }}
+                </div>
+                <span
+                  v-if="editingGatewayProfileId && gatewayProfiles.find(profile => profile.id === editingGatewayProfileId)?.isPrimary"
+                  class="badge badge--sm badge--warning-tech"
+                >
+                  {{ $t('platform.openai.codexDialog.gatewayProfilePrimary') }}
+                </span>
+              </div>
+
+              <div class="mt-3 space-y-3">
+                <div class="space-y-2">
+                  <label class="label mb-0">
+                    {{ $t('platform.openai.codexDialog.gatewayProfileName') }}
+                    <span class="text-danger">*</span>
+                  </label>
+                  <input
+                    v-model="gatewayProfileDraft.name"
+                    type="text"
+                    class="input"
+                    :placeholder="$t('platform.openai.codexDialog.gatewayProfileNamePlaceholder')"
+                  />
+                </div>
+
+                <div class="grid gap-3 md:grid-cols-2">
+                  <div class="space-y-2">
+                    <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfileMemberCode') }}</label>
+                    <input
+                      v-model="gatewayProfileDraft.memberCode"
+                      type="text"
+                      class="input font-mono"
+                      :placeholder="$t('platform.openai.codexDialog.gatewayProfileMemberCodePlaceholder')"
+                    />
+                  </div>
+
+                  <div class="space-y-2">
+                    <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfileRoleTitle') }}</label>
+                    <input
+                      v-model="gatewayProfileDraft.roleTitle"
+                      type="text"
+                      class="input"
+                      :placeholder="$t('platform.openai.codexDialog.gatewayProfileRoleTitlePlaceholder')"
+                    />
+                  </div>
+                </div>
+
+                <div class="space-y-2">
+                  <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfilePersonaSummary') }}</label>
+                  <textarea
+                    v-model="gatewayProfileDraft.personaSummary"
+                    rows="3"
+                    class="input min-h-[88px] resize-y"
+                    :placeholder="$t('platform.openai.codexDialog.gatewayProfilePersonaSummaryPlaceholder')"
+                  ></textarea>
+                </div>
+
+                <div class="grid gap-3 md:grid-cols-2">
+                  <div class="space-y-2">
+                    <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfileColor') }}</label>
+                    <input
+                      v-model="gatewayProfileDraft.color"
+                      type="text"
+                      class="input font-mono"
+                      :placeholder="$t('platform.openai.codexDialog.gatewayProfileColorPlaceholder')"
+                    />
+                  </div>
+
+                  <div class="space-y-2">
+                    <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfileEnabled') }}</label>
+                    <label class="flex h-[38px] items-center gap-2 rounded-lg border border-border bg-bg-base px-3 text-[13px] text-text">
+                      <input v-model="gatewayProfileDraft.enabled" type="checkbox" class="accent-accent" />
+                      <span>{{ $t('platform.openai.codexDialog.gatewayProfileEnabled') }}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="space-y-2">
+                  <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfileNotes') }}</label>
+                  <textarea
+                    v-model="gatewayProfileDraft.notes"
+                    rows="2"
+                    class="input min-h-[72px] resize-y"
+                    :placeholder="$t('platform.openai.codexDialog.gatewayProfileNotesPlaceholder')"
+                  ></textarea>
+                </div>
+
+                <div class="space-y-2">
+                  <label class="label mb-0">{{ $t('platform.openai.codexDialog.gatewayProfileApiKey') }}</label>
+                  <div class="flex gap-2">
+                    <input
+                      v-model="gatewayProfileDraft.apiKey"
+                      :type="showGatewayProfileApiKey ? 'text' : 'password'"
+                      class="input font-mono"
+                      :placeholder="$t('platform.openai.codexDialog.gatewayProfileApiKeyPlaceholder')"
+                    />
+                    <button
+                      class="btn btn--icon btn--ghost !h-[34px] !w-[34px] shrink-0"
+                      v-tooltip="showGatewayProfileApiKey ? $t('platform.openai.codexDialog.hideApiKey') : $t('platform.openai.codexDialog.showApiKey')"
+                      @click="showGatewayProfileApiKey = !showGatewayProfileApiKey"
+                    >
+                      <svg v-if="showGatewayProfileApiKey" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27z"/>
+                      </svg>
+                      <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/>
+                      </svg>
+                    </button>
+                    <button
+                      class="btn btn--icon btn--ghost !h-[34px] !w-[34px] shrink-0"
+                      v-tooltip="$t('platform.openai.codexDialog.generateApiKey')"
+                      @click="generateGatewayProfileApiKey"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+                        <path d="M12 8v8M8 12h8"></path>
+                      </svg>
+                    </button>
+                    <button
+                      class="btn btn--icon btn--ghost !h-[34px] !w-[34px] shrink-0"
+                      v-tooltip="$t('common.copy')"
+                      @click="copyText(gatewayProfileDraft.apiKey)"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="text-[11px] text-text-muted">
+                    {{ $t('platform.openai.codexDialog.gatewayProfileApiKeyHint') }}
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  <button class="btn btn--secondary btn--sm" @click="cancelGatewayProfileEdit">
+                    {{ $t('platform.openai.codexDialog.gatewayProfileCancel') }}
+                  </button>
+                  <button class="btn btn--primary btn--sm" :disabled="isSavingGatewayProfile" @click="saveGatewayProfile">
+                    <span v-if="isSavingGatewayProfile" class="btn-spinner" aria-hidden="true"></span>
+                    {{ $t('platform.openai.codexDialog.gatewayProfileSave') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div v-else class="flex min-h-[240px] flex-col items-start justify-center rounded-lg border border-dashed border-border/70 bg-muted/10 p-4">
+              <div class="text-[13px] font-semibold">{{ $t('platform.openai.codexDialog.gatewayProfileAdd') }}</div>
+              <div class="mt-2 text-[12px] text-text-muted">
+                {{ $t('platform.openai.codexDialog.gatewayProfilesEmptyHint') }}
+              </div>
+              <button class="btn btn--primary btn--sm mt-4" @click="openCreateGatewayProfile">
+                {{ $t('platform.openai.codexDialog.gatewayProfileAdd') }}
+              </button>
+            </div>
+
+            <div v-if="isGatewayProfilesExpanded" class="space-y-3">
+              <div
+                v-if="visibleGatewayProfiles.length === 0 && gatewayProfileDraft"
+                class="rounded-lg border border-dashed border-border/70 bg-muted/10 p-4 text-center"
+              >
+                <div class="text-[13px] font-semibold">{{ $t('platform.openai.codexDialog.gatewayProfilesEmpty') }}</div>
+                <div class="mt-2 text-[12px] text-text-muted">
+                  {{ $t('platform.openai.codexDialog.gatewayProfilesEmptyHint') }}
+                </div>
+              </div>
+
+              <div
+                v-for="profile in visibleGatewayProfiles"
+                :key="profile.id"
+                class="rounded-lg border border-border/60 bg-muted/10 p-3"
+              >
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="status-dot" :style="{ color: profile.color || '#94a3b8' }"></span>
+                      <div class="truncate text-[13px] font-semibold">{{ profile.name }}</div>
+                      <span v-if="profile.memberCode" class="badge badge--sm">{{ profile.memberCode }}</span>
+                      <span :class="['badge badge--sm', profile.enabled ? 'badge--success-tech' : 'badge--danger-tech']">
+                        {{ profile.enabled ? $t('platform.openai.codexDialog.gatewayProfileStatusEnabled') : $t('platform.openai.codexDialog.gatewayProfileStatusDisabled') }}
+                      </span>
+                      <span v-if="profile.isPrimary" class="badge badge--sm badge--warning-tech">
+                        {{ $t('platform.openai.codexDialog.gatewayProfilePrimary') }}
+                      </span>
+                    </div>
+
+                    <div class="mt-1 text-[12px] text-text-muted">
+                      {{ buildGatewayProfileSummary(profile) }}
+                    </div>
+
+                    <div v-if="profile.personaSummary" class="mt-2 text-[12px] text-text">
+                      {{ profile.personaSummary }}
+                    </div>
+
+                    <div class="mt-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.gatewayProfileKeyPreview') }}</div>
+                      <div
+                        class="mt-1 rounded-lg border border-border/60 bg-bg-base px-3 py-2 font-mono text-[12px]"
+                        v-tooltip="profile.apiKey"
+                      >
+                        {{ maskApiKey(profile.apiKey) }}
+                      </div>
+                    </div>
+
+                    <div v-if="profile.notes" class="mt-2 text-[11px] text-text-muted">
+                      {{ profile.notes }}
+                    </div>
+                  </div>
+
+                  <div class="flex flex-wrap items-center justify-end gap-2">
+                    <button class="btn btn--secondary btn--sm" @click="copyGatewayProfileAccess(profile)">
+                      {{ $t('platform.openai.codexDialog.gatewayProfileCopyAccess') }}
+                    </button>
+                    <button class="btn btn--ghost btn--sm" @click="openEditGatewayProfile(profile)">
+                      {{ $t('common.edit') }}
+                    </button>
+                    <button class="btn btn--ghost btn--sm" :disabled="isSavingGatewayProfile" @click="regenerateGatewayProfileApiKey(profile)">
+                      {{ $t('platform.openai.codexDialog.gatewayProfileRegenerate') }}
+                    </button>
+                    <button class="btn btn--ghost btn--sm" :disabled="isSavingGatewayProfile" @click="toggleGatewayProfileEnabled(profile)">
+                      {{ profile.enabled ? $t('platform.openai.codexDialog.gatewayProfileDisable') : $t('platform.openai.codexDialog.gatewayProfileEnable') }}
+                    </button>
+                    <button class="btn btn--ghost btn--sm text-danger" :disabled="isSavingGatewayProfile" @click="deleteGatewayProfile(profile)">
+                      {{ $t('platform.openai.codexDialog.gatewayProfileDelete') }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 策略选择器 + 快捷切换 -->
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid gap-4 md:grid-cols-3">
           <div class="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
             <span class="text-[13px] text-text-secondary">{{ $t('platform.openai.codexDialog.poolStrategy') }}</span>
             <div class="flex items-center gap-2">
@@ -192,6 +557,44 @@
               </button>
             </div>
           </div>
+          <div class="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
+            <span class="text-[13px] text-text-secondary">{{ $t('platform.openai.codexDialog.memberScope') }}</span>
+            <FloatingDropdown placement="bottom-end" :offset="4">
+              <template #trigger="{ isOpen }">
+                <button
+                  class="btn btn--secondary btn--sm h-8 flex items-center gap-1 px-2"
+                  :class="{ 'btn--light': !isOpen }"
+                  type="button"
+                >
+                  <span class="truncate max-w-[140px] text-[13px]">{{ selectedMemberScopeLabel }}</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M6 9l6 6 6-6"/>
+                  </svg>
+                </button>
+              </template>
+              <template #default="{ close }">
+                <div class="py-1">
+                  <button
+                    class="dropdown-item flex items-center gap-2 px-3 py-1.5 text-[13px]"
+                    :class="{ 'bg-primary/10': !selectedMemberCode }"
+                    @click="selectMemberScope('', close)"
+                  >
+                    <span>{{ $t('platform.openai.codexDialog.memberScopeAll') }}</span>
+                  </button>
+                  <button
+                    v-for="profile in memberScopeProfiles"
+                    :key="profile.id"
+                    class="dropdown-item flex items-center gap-2 px-3 py-1.5 text-[13px]"
+                    :class="{ 'bg-primary/10': profile.memberCode === selectedMemberCode }"
+                    @click="selectMemberScope(profile.memberCode, close)"
+                  >
+                    <span class="status-dot" :style="{ color: profile.color || '#94a3b8' }"></span>
+                    <span class="truncate">{{ buildMemberScopeLabel(profile) }}</span>
+                  </button>
+                </div>
+              </template>
+            </FloatingDropdown>
+          </div>
         </div>
 
         <div class="grid gap-4 md:grid-cols-3">
@@ -216,7 +619,12 @@
         </div>
 
         <!-- 月度趋势图 -->
-        <CodexUsageChart :loading="isLoadingChart" :chart-data="dailyStats" />
+        <CodexUsageChart
+          :loading="isLoadingChart"
+          :chart-data="dailyStats"
+          :member-series="resolvedDailyStatsSeries"
+          :scope-label="selectedMemberScopeLabel"
+        />
       </div>
 
       <div v-else class="flex h-full flex-col gap-2 p-1">
@@ -248,6 +656,42 @@
                       @click="selectLogRange(range.value, close)"
                     >
                       <span>{{ range.label }}</span>
+                    </button>
+                  </div>
+                </template>
+              </FloatingDropdown>
+              <!-- 成员筛选 -->
+              <FloatingDropdown placement="bottom-end" :offset="4">
+                <template #trigger="{ isOpen }">
+                  <button
+                    class="btn btn--secondary btn--sm h-8 flex items-center gap-1 px-2"
+                    :class="{ 'btn--light': !isOpen }"
+                    type="button"
+                  >
+                    <span class="text-[13px] truncate max-w-[140px]">{{ selectedMemberScopeLabel }}</span>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M6 9l6 6 6-6"/>
+                    </svg>
+                  </button>
+                </template>
+                <template #default="{ close }">
+                  <div class="py-1">
+                    <button
+                      class="dropdown-item flex items-center gap-2 px-3 py-1.5 text-[13px]"
+                      :class="{ 'bg-primary/10': !selectedMemberCode }"
+                      @click="selectMemberScope('', close)"
+                    >
+                      <span>{{ $t('platform.openai.codexDialog.memberScopeAll') }}</span>
+                    </button>
+                    <button
+                      v-for="profile in memberScopeProfiles"
+                      :key="profile.id"
+                      class="dropdown-item flex items-center gap-2 px-3 py-1.5 text-[13px]"
+                      :class="{ 'bg-primary/10': profile.memberCode === selectedMemberCode }"
+                      @click="selectMemberScope(profile.memberCode, close)"
+                    >
+                      <span class="status-dot" :style="{ color: profile.color || '#94a3b8' }"></span>
+                      <span class="truncate">{{ buildMemberScopeLabel(profile) }}</span>
                     </button>
                   </div>
                 </template>
@@ -324,35 +768,65 @@
             <table class="table table-fixed">
               <thead class="sticky top-0 z-10 bg-bg-base rounded-t-lg overflow-hidden">
                 <tr>
-                  <th class="w-[12%] first:rounded-tl-lg">{{ $t('platform.openai.codexDialog.time') }}</th>
-                  <th class="w-[16%]">{{ $t('platform.openai.codexDialog.account') }}</th>
-                  <th class="w-[15%]">{{ $t('platform.openai.codexDialog.model') }}</th>
-                  <th class="w-[8%]">{{ $t('platform.openai.codexDialog.format') }}</th>
-                  <th class="w-[8%] text-right">{{ $t('platform.openai.codexDialog.inputTokens') }}</th>
-                  <th class="w-[8%] text-right">{{ $t('platform.openai.codexDialog.outputTokens') }}</th>
-                  <th class="w-[8%] text-right">{{ $t('platform.openai.codexDialog.totalTokens') }}</th>
-                  <th class="w-[7%]">{{ $t('platform.openai.codexDialog.status') }}</th>
-                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.duration') }}</th>
-                  <th class="w-[11%] last:rounded-tr-lg">{{ $t('platform.openai.codexDialog.error') }}</th>
+                  <th class="w-[11%] first:rounded-tl-lg">{{ $t('platform.openai.codexDialog.time') }}</th>
+                  <th class="w-[13%]">{{ $t('platform.openai.codexDialog.account') }}</th>
+                  <th class="w-[13%]">{{ $t('platform.openai.codexDialog.member') }}</th>
+                  <th class="w-[13%]">{{ $t('platform.openai.codexDialog.model') }}</th>
+                  <th class="w-[11%]">{{ $t('platform.openai.codexDialog.format') }}</th>
+                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.inputTokens') }}</th>
+                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.outputTokens') }}</th>
+                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.totalTokens') }}</th>
+                  <th class="w-[5%]">{{ $t('platform.openai.codexDialog.status') }}</th>
+                  <th class="w-[6%] text-right">{{ $t('platform.openai.codexDialog.duration') }}</th>
+                  <th class="w-[9%] last:rounded-tr-lg">{{ $t('platform.openai.codexDialog.error') }}</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="logPage.items.length === 0">
-                  <td colspan="10" class="text-center text-text-muted">{{ $t('platform.openai.codexDialog.noLogs') }}</td>
+                  <td colspan="11" class="text-center text-text-muted">{{ $t('platform.openai.codexDialog.noLogs') }}</td>
                 </tr>
                 <tr v-for="log in logPage.items" :key="log.id">
                   <td class="font-mono text-[11px]">{{ formatTs(log.timestamp) }}</td>
                   <td class="text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.accountEmail">{{ log.accountEmail || '-' }}</span></td>
+                  <td class="text-[11px] truncate">
+                    <span class="inline-flex max-w-full items-center gap-1">
+                      <span
+                        v-if="buildLogMemberLabel(log) !== '-'"
+                        class="status-dot shrink-0"
+                        :style="{ color: log.color || '#94a3b8' }"
+                      ></span>
+                      <span class="inline-block -mb-1 truncate" v-tooltip="buildLogMemberTooltip(log) || buildLogMemberLabel(log)">
+                        {{ buildLogMemberLabel(log) }}
+                      </span>
+                    </span>
+                  </td>
                   <td class="font-mono text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.model">{{ log.model }}</span></td>
-                  <td class="text-[11px]">{{ log.format }}</td>
+                  <td class="text-[11px]">
+                    <span class="inline-block -mb-1 truncate" v-tooltip="buildLogRouteTooltip(log)">
+                      {{ formatLogFormat(log.format) }}
+                    </span>
+                    <span class="mt-0.5 block truncate font-mono text-[10px] text-text-muted" v-tooltip="buildLogRouteTooltip(log)">
+                      {{ buildLogPrimaryPath(log) }}
+                    </span>
+                  </td>
                   <td class="text-right text-[11px]">{{ formatTokens(log.inputTokens) }}</td>
                   <td class="text-right text-[11px]">{{ formatTokens(log.outputTokens) }}</td>
                   <td class="text-right text-[11px] font-semibold">{{ formatTokens(log.totalTokens) }}</td>
-                  <td>
-                    <span :class="['badge badge--sm', log.status === 'success' ? 'badge--success-tech' : 'badge--danger-tech']">{{ log.status }}</span>
+                  <td class="text-center">
+                    <span class="inline-flex items-center gap-1" v-tooltip="buildLogStatusTooltip(log)">
+                      <span
+                        class="status-dot inline-block"
+                        :class="log.status === 'success' ? 'text-success' : 'text-danger'"
+                      ></span>
+                      <span v-if="log.upstreamStatusCode" class="font-mono text-[10px] text-text-muted">
+                        {{ log.upstreamStatusCode }}
+                      </span>
+                    </span>
                   </td>
                   <td class="text-right text-[11px]">{{ formatDuration(log.requestDurationMs) }}</td>
-                  <td class="text-[11px] text-danger truncate"><span class="inline-block -mb-1" v-tooltip="log.errorMessage || ''">{{ log.errorMessage || '-' }}</span></td>
+                  <td class="text-[11px] text-danger truncate">
+                    <span class="inline-block -mb-1" v-tooltip="buildLogErrorTooltip(log)">{{ log.errorMessage || '-' }}</span>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -377,7 +851,7 @@
     <CodexQuickSwitchModal
       v-if="showQuickSwitchModal"
       :type="showQuickSwitchModal"
-      :base-url="accessConfig.serverUrl + '/v1'"
+      :base-url="accessConfig.baseUrl"
       :api-key="apiKeyInput"
       @close="showQuickSwitchModal = ''"
       @switched="showQuickSwitchModal = ''"
@@ -386,8 +860,9 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { useI18n } from 'vue-i18n'
 import BaseModal from '@/components/common/BaseModal.vue'
 import FloatingDropdown from '@/components/common/FloatingDropdown.vue'
@@ -401,14 +876,20 @@ const { t: $t } = useI18n()
 const isLoading = ref(false)
 const isToggling = ref(false)
 const isSavingConfig = ref(false)
+const isRefreshingRelay = ref(false)
+const isRepairingRelay = ref(false)
 const showApiKey = ref(false)
 const activeTab = ref('overview')
 const showQuickSwitchModal = ref('') // 'codex' | 'droid' | ''
 const SHARED_PORT = 8766
+const DEFAULT_GATEWAY_PROFILE_ID = 'codex-default'
 
 const serverStatus = ref({ running: false, address: `http://127.0.0.1:${SHARED_PORT}`, port: SHARED_PORT, poolStatus: null })
 const accessConfig = ref({
   serverUrl: `http://127.0.0.1:${SHARED_PORT}`,
+  localBaseUrl: `http://127.0.0.1:${SHARED_PORT}/v1`,
+  publicBaseUrl: '',
+  baseUrl: `http://127.0.0.1:${SHARED_PORT}/v1`,
   apiKey: ''
 })
 const poolStatus = ref({
@@ -425,13 +906,51 @@ const poolStatus = ref({
 })
 const periodStats = ref({ todayRequests: 0, todayTokens: 0, weekRequests: 0, weekTokens: 0, monthRequests: 0, monthTokens: 0 })
 const allTimeStats = ref({ requests: 0, tokens: 0 })
+const relayHealth = ref({
+  overall: { state: 'unknown' },
+  local: {},
+  public: {}
+})
 
 const apiKeyInput = ref('')
+const publicBaseUrlInput = ref('')
 const isApiKeyDirty = ref(false)
+const isPublicBaseUrlDirty = ref(false)
 const poolStrategy = ref('round-robin')
 const selectedAccountId = ref('')
 const isChangingStrategy = ref(false)
 const availableAccounts = ref([])
+const gatewayProfiles = ref([])
+const isSavingGatewayProfile = ref(false)
+const isImportingGatewayProfiles = ref(false)
+const isExportingGatewayProfiles = ref(false)
+const isGatewayProfilesExpanded = ref(false)
+const selectedMemberCode = ref('')
+const gatewayProfileDraft = ref(null)
+const editingGatewayProfileId = ref('')
+const showGatewayProfileApiKey = ref(false)
+
+const visibleGatewayProfiles = computed(() =>
+  gatewayProfiles.value.filter(profile => profile.id !== DEFAULT_GATEWAY_PROFILE_ID)
+)
+
+const memberScopeProfiles = computed(() =>
+  visibleGatewayProfiles.value.filter(profile => profile.memberCode)
+)
+
+const enabledGatewayProfileCount = computed(() =>
+  visibleGatewayProfiles.value.filter(profile => profile.enabled).length
+)
+
+const selectedMemberProfile = computed(() =>
+  memberScopeProfiles.value.find(profile => profile.memberCode === selectedMemberCode.value) || null
+)
+
+const selectedMemberScopeLabel = computed(() =>
+  selectedMemberProfile.value
+    ? buildMemberScopeLabel(selectedMemberProfile.value)
+    : $t('platform.openai.codexDialog.memberScopeAll')
+)
 
 const applyPoolStatus = (rawStatus) => {
   poolStatus.value = toCamel(rawStatus)
@@ -480,16 +999,41 @@ const logRange = ref('7d')
 // 图表相关状态
 const isLoadingChart = ref(false)
 const dailyStats = ref([])
+const dailyStatsSeries = ref([])
+
+const resolvedDailyStatsSeries = computed(() => {
+  if (!Array.isArray(dailyStatsSeries.value) || dailyStatsSeries.value.length === 0) {
+    return []
+  }
+
+  const profilesByCode = new Map(
+    memberScopeProfiles.value.map(profile => [profile.memberCode, profile])
+  )
+
+  return dailyStatsSeries.value.map((series, index) => {
+    const memberCode = series?.memberCode || ''
+    const profile = profilesByCode.get(memberCode)
+    return {
+      memberCode,
+      displayLabel: profile
+        ? buildMemberScopeLabel(profile)
+        : (series?.displayLabel || memberCode || `Member ${index + 1}`),
+      color: profile?.color || series?.color || '',
+      stats: Array.isArray(series?.stats) ? series.stats : []
+    }
+  })
+})
 
 let pollTimer = null
-let apiKeySaveTimer = null
+let accessConfigSaveTimer = null
+let unlistenRelayHealth = null
 
-// 防抖保存 API Key
-const saveApiKeyDebounced = () => {
-  if (apiKeySaveTimer) {
-    clearTimeout(apiKeySaveTimer)
+// 防抖保存访问配置
+const saveAccessConfigDebounced = () => {
+  if (accessConfigSaveTimer) {
+    clearTimeout(accessConfigSaveTimer)
   }
-  apiKeySaveTimer = setTimeout(() => {
+  accessConfigSaveTimer = setTimeout(() => {
     saveAccessConfig()
   }, 800)
 }
@@ -503,6 +1047,15 @@ const toCamel = (obj) => {
     out[camel] = toCamel(value)
   }
   return out
+}
+
+const normalizeRelayHealth = (payload) => {
+  const data = toCamel(payload || {})
+  return {
+    overall: data.overall || { state: 'unknown' },
+    local: data.local || {},
+    public: data.public || {}
+  }
 }
 
 const getLogRange = () => {
@@ -550,6 +1103,83 @@ const formatDuration = (ms) => {
   return `${(n / 3600000).toFixed(1)}h`
 }
 
+const formatLogFormat = (value) => {
+  const normalized = String(value || '').trim()
+  switch (normalized) {
+    case 'openai-responses':
+      return 'responses'
+    case 'openai-responses-compact':
+      return 'compact'
+    case 'openai-memories-trace-summarize':
+      return 'trace_summarize'
+    case 'openai-chat':
+      return 'chat'
+    default:
+      return normalized || '-'
+  }
+}
+
+const buildLogPrimaryPath = (log) => {
+  if (!log || typeof log !== 'object') return '-'
+  return String(log.requestPath || log.upstreamPath || '').trim() || '-'
+}
+
+const buildLogRouteTooltip = (log) => {
+  if (!log || typeof log !== 'object') return ''
+
+  const lines = [
+    `${$t('platform.openai.codexDialog.requestPath')}: ${String(log.requestPath || '').trim() || '-'}`,
+    `${$t('platform.openai.codexDialog.upstreamPath')}: ${String(log.upstreamPath || '').trim() || '-'}`
+  ]
+
+  return lines.join('\n')
+}
+
+const buildLogStatusTooltip = (log) => {
+  if (!log || typeof log !== 'object') return ''
+
+  const lines = [
+    `${$t('platform.openai.codexDialog.status')}: ${String(log.status || '').trim() || '-'}`
+  ]
+
+  if (log.upstreamStatusCode) {
+    lines.push(`${$t('platform.openai.codexDialog.httpStatus')}: ${log.upstreamStatusCode}`)
+  }
+  if (log.upstreamRequestId) {
+    lines.push(`x-request-id: ${String(log.upstreamRequestId).trim()}`)
+  }
+  if (log.upstreamCfRay) {
+    lines.push(`cf-ray: ${String(log.upstreamCfRay).trim()}`)
+  }
+
+  return lines.join('\n')
+}
+
+const buildLogErrorTooltip = (log) => {
+  if (!log || typeof log !== 'object') return ''
+
+  const lines = []
+  const errorMessage = String(log.errorMessage || '').trim()
+  if (errorMessage) {
+    lines.push(errorMessage)
+  }
+
+  lines.push(`${$t('platform.openai.codexDialog.requestPath')}: ${String(log.requestPath || '').trim() || '-'}`)
+  lines.push(`${$t('platform.openai.codexDialog.upstreamPath')}: ${String(log.upstreamPath || '').trim() || '-'}`)
+
+  if (log.upstreamStatusCode) {
+    lines.push(`${$t('platform.openai.codexDialog.httpStatus')}: ${log.upstreamStatusCode}`)
+  }
+  if (log.upstreamRequestId) {
+    lines.push(`x-request-id: ${String(log.upstreamRequestId).trim()}`)
+  }
+  if (log.upstreamCfRay) {
+    lines.push(`cf-ray: ${String(log.upstreamCfRay).trim()}`)
+  }
+
+  return lines.join('\n')
+}
+
 const copyText = async (text) => {
   const value = String(text || '').trim()
   if (!value) {
@@ -583,6 +1213,321 @@ const generateApiKey = () => {
   window.$notify?.success($t('platform.openai.codexDialog.generateApiKeySuccess'))
 }
 
+const normalizeGatewayProfile = (raw) => {
+  const profile = toCamel(raw || {})
+  return {
+    id: profile.id || '',
+    name: profile.name || '',
+    apiKey: profile.apiKey || '',
+    enabled: profile.enabled !== false,
+    isPrimary: !!profile.isPrimary,
+    memberCode: profile.memberCode || '',
+    roleTitle: profile.roleTitle || '',
+    personaSummary: profile.personaSummary || '',
+    color: profile.color || '',
+    notes: profile.notes || ''
+  }
+}
+
+const buildGatewayProfileDraft = (profile = null) => ({
+  name: profile?.name || '',
+  apiKey: profile?.apiKey || '',
+  enabled: profile?.enabled !== false,
+  memberCode: profile?.memberCode || '',
+  roleTitle: profile?.roleTitle || '',
+  personaSummary: profile?.personaSummary || '',
+  color: profile?.color || '',
+  notes: profile?.notes || ''
+})
+
+const normalizeMemberCode = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+
+const maskApiKey = (value) => {
+  const trimmed = String(value || '').trim()
+  if (!trimmed) return '-'
+  if (trimmed.length <= 12) return trimmed
+  return `${trimmed.slice(0, 8)}...${trimmed.slice(-4)}`
+}
+
+const buildGatewayProfileSummary = (profile) => {
+  return [profile.memberCode, profile.roleTitle].filter(Boolean).join(' · ') || $t('platform.openai.codexDialog.gatewayProfileNoSummary')
+}
+
+const buildMemberScopeLabel = (profile) => {
+  return [profile.name, profile.memberCode].filter(Boolean).join(' · ') || profile.name || profile.memberCode || $t('platform.openai.codexDialog.memberScopeAll')
+}
+
+const buildLogMemberLabel = (log) => {
+  if (!log || typeof log !== 'object') return '-'
+
+  const displayLabel = String(log.displayLabel || '').trim()
+  if (displayLabel) {
+    return displayLabel
+  }
+
+  const fallback = [log.memberCode, log.roleTitle]
+    .map(value => String(value || '').trim())
+    .filter(Boolean)
+    .join(' · ')
+
+  return fallback || '-'
+}
+
+const buildLogMemberTooltip = (log) => {
+  if (!log || typeof log !== 'object') return ''
+
+  const summary = [log.memberCode, log.roleTitle]
+    .map(value => String(value || '').trim())
+    .filter(Boolean)
+    .join(' · ')
+
+  return Array.from(new Set([
+    String(log.displayLabel || '').trim(),
+    summary,
+    String(log.gatewayProfileName || '').trim(),
+    log.apiKeySuffix ? `...${String(log.apiKeySuffix).trim()}` : ''
+  ].filter(Boolean))).join('\n')
+}
+
+const currentMemberScopeParam = () => selectedMemberCode.value.trim() || null
+
+const buildGatewayProfilePayload = (draft) => ({
+  name: draft.name.trim() || null,
+  apiKey: draft.apiKey.trim() || null,
+  enabled: !!draft.enabled,
+  memberCode: draft.memberCode.trim() || null,
+  roleTitle: draft.roleTitle.trim() || null,
+  personaSummary: draft.personaSummary.trim() || null,
+  color: draft.color.trim() || null,
+  notes: draft.notes.trim() || null
+})
+
+const buildGatewayProfilesExportFileName = () => {
+  const now = new Date()
+  const pad = (value) => String(value).padStart(2, '0')
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+  return `codex-team-access-${date}.txt`
+}
+
+const buildGatewayProfilesExportText = () => {
+  const exportProfiles = memberScopeProfiles.value.filter(profile =>
+    profile.enabled && profile.apiKey.trim()
+  )
+
+  if (exportProfiles.length === 0) {
+    return ''
+  }
+
+  const publicBaseUrl = (publicBaseUrlInput.value || accessConfig.value.publicBaseUrl || '').trim()
+  const localBaseUrl = (accessConfig.value.localBaseUrl || `http://127.0.0.1:${SHARED_PORT}/v1`).trim()
+  const primaryBaseUrl = publicBaseUrl || localBaseUrl
+
+  return exportProfiles
+    .map((profile) => {
+      const memberName = (profile.name || profile.memberCode || 'Member').trim()
+      const memberCode = profile.memberCode.trim()
+      const lines = [
+        `# ${memberName} · ${memberCode}`,
+        `OPENAI_BASE_URL=${primaryBaseUrl}`,
+        `OPENAI_API_KEY=${profile.apiKey.trim()}`
+      ]
+
+      if (localBaseUrl && localBaseUrl !== primaryBaseUrl) {
+        lines.push('# Local fallback:')
+        lines.push(`# OPENAI_BASE_URL=${localBaseUrl}`)
+      }
+
+      return lines.join('\n')
+    })
+    .join('\n\n')
+}
+
+const loadGatewayProfiles = async () => {
+  try {
+    const raw = await invoke('list_codex_gateway_profiles')
+    gatewayProfiles.value = (Array.isArray(raw) ? raw : []).map(normalizeGatewayProfile)
+  } catch (error) {
+    console.error('Failed to load gateway profiles:', error)
+  }
+}
+
+const openCreateGatewayProfile = () => {
+  editingGatewayProfileId.value = ''
+  gatewayProfileDraft.value = buildGatewayProfileDraft()
+  showGatewayProfileApiKey.value = false
+}
+
+const openEditGatewayProfile = (profile) => {
+  editingGatewayProfileId.value = profile.id
+  gatewayProfileDraft.value = buildGatewayProfileDraft(profile)
+  showGatewayProfileApiKey.value = false
+}
+
+const cancelGatewayProfileEdit = () => {
+  gatewayProfileDraft.value = null
+  editingGatewayProfileId.value = ''
+  showGatewayProfileApiKey.value = false
+}
+
+const generateGatewayProfileApiKey = () => {
+  if (!gatewayProfileDraft.value) return
+  const memberCode = normalizeMemberCode(gatewayProfileDraft.value.memberCode)
+  gatewayProfileDraft.value.apiKey = memberCode
+    ? `sk-team-${memberCode}-${randomBytesHex(4)}`
+    : `sk-${randomBytesHex(24)}`
+  showGatewayProfileApiKey.value = true
+}
+
+const saveGatewayProfile = async () => {
+  if (!gatewayProfileDraft.value || isSavingGatewayProfile.value) return
+  const name = gatewayProfileDraft.value.name.trim()
+  if (!name) {
+    window.$notify?.warning($t('platform.openai.codexDialog.gatewayProfileNameRequired'))
+    return
+  }
+  if (editingGatewayProfileId.value && !gatewayProfileDraft.value.apiKey.trim()) {
+    window.$notify?.warning($t('platform.openai.codexDialog.gatewayProfileApiKeyRequired'))
+    return
+  }
+
+  isSavingGatewayProfile.value = true
+  try {
+    const payload = buildGatewayProfilePayload(gatewayProfileDraft.value)
+    if (editingGatewayProfileId.value) {
+      await invoke('update_codex_gateway_profile', {
+        profileId: editingGatewayProfileId.value,
+        ...payload
+      })
+    } else {
+      await invoke('create_codex_gateway_profile', payload)
+    }
+    await Promise.all([loadGatewayProfiles(), loadAccessConfig()])
+    cancelGatewayProfileEdit()
+    window.$notify?.success($t('platform.openai.codexDialog.gatewayProfileSaveSuccess'))
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.gatewayProfileSaveFailed', { error: error?.message || error }))
+  } finally {
+    isSavingGatewayProfile.value = false
+  }
+}
+
+const toggleGatewayProfileEnabled = async (profile) => {
+  if (isSavingGatewayProfile.value) return
+  isSavingGatewayProfile.value = true
+  try {
+    await invoke('update_codex_gateway_profile', {
+      profileId: profile.id,
+      enabled: !profile.enabled
+    })
+    await Promise.all([loadGatewayProfiles(), loadAccessConfig()])
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.gatewayProfileSaveFailed', { error: error?.message || error }))
+  } finally {
+    isSavingGatewayProfile.value = false
+  }
+}
+
+const regenerateGatewayProfileApiKey = async (profile) => {
+  if (isSavingGatewayProfile.value) return
+  isSavingGatewayProfile.value = true
+  try {
+    const raw = await invoke('regenerate_codex_gateway_profile_api_key', {
+      profileId: profile.id
+    })
+    const updated = normalizeGatewayProfile(raw)
+    gatewayProfiles.value = gatewayProfiles.value.map(item => (item.id === updated.id ? updated : item))
+    if (editingGatewayProfileId.value === updated.id && gatewayProfileDraft.value) {
+      gatewayProfileDraft.value = buildGatewayProfileDraft(updated)
+    }
+    await loadAccessConfig()
+    window.$notify?.success($t('platform.openai.codexDialog.gatewayProfileRegenerated'))
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.gatewayProfileSaveFailed', { error: error?.message || error }))
+  } finally {
+    isSavingGatewayProfile.value = false
+  }
+}
+
+const deleteGatewayProfile = async (profile) => {
+  if (isSavingGatewayProfile.value) return
+  const confirmed = window.confirm($t('platform.openai.codexDialog.gatewayProfileDeleteConfirm', { name: profile.name || profile.id }))
+  if (!confirmed) return
+
+  isSavingGatewayProfile.value = true
+  try {
+    await invoke('delete_codex_gateway_profile', { profileId: profile.id })
+    await Promise.all([loadGatewayProfiles(), loadAccessConfig()])
+    if (editingGatewayProfileId.value === profile.id) {
+      cancelGatewayProfileEdit()
+    }
+    window.$notify?.success($t('platform.openai.codexDialog.gatewayProfileDeleted'))
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.gatewayProfileSaveFailed', { error: error?.message || error }))
+  } finally {
+    isSavingGatewayProfile.value = false
+  }
+}
+
+const importGatewayProfilesFromTeamTemplate = async () => {
+  if (isImportingGatewayProfiles.value) return
+  isImportingGatewayProfiles.value = true
+  try {
+    const raw = await invoke('import_codex_team_template')
+    gatewayProfiles.value = (Array.isArray(raw) ? raw : []).map(normalizeGatewayProfile)
+    await loadAccessConfig()
+    window.$notify?.success($t('platform.openai.codexDialog.gatewayProfileImportSuccess'))
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.gatewayProfileSaveFailed', { error: error?.message || error }))
+  } finally {
+    isImportingGatewayProfiles.value = false
+  }
+}
+
+const copyGatewayProfileAccess = async (profile) => {
+  const baseUrl = accessConfig.value.publicBaseUrl || accessConfig.value.localBaseUrl || accessConfig.value.baseUrl
+  await copyText(`BASE_URL=${baseUrl}\nAPI_KEY=${profile.apiKey}`)
+}
+
+const exportGatewayProfilesAsTxt = async () => {
+  if (isExportingGatewayProfiles.value) return
+
+  const txtContent = buildGatewayProfilesExportText()
+  if (!txtContent) {
+    window.$notify?.warning($t('platform.openai.codexDialog.gatewayProfileExportEmpty'))
+    return
+  }
+
+  isExportingGatewayProfiles.value = true
+  try {
+    const { save } = await import('@tauri-apps/plugin-dialog')
+    const { writeTextFile } = await import('@tauri-apps/plugin-fs')
+
+    const filePath = await save({
+      defaultPath: buildGatewayProfilesExportFileName(),
+      filters: [
+        {
+          name: 'Text',
+          extensions: ['txt']
+        }
+      ]
+    })
+
+    if (!filePath) {
+      return
+    }
+
+    await writeTextFile(filePath, txtContent)
+    window.$notify?.success($t('platform.openai.codexDialog.gatewayProfileExportSuccess'))
+  } catch (error) {
+    if (error?.message?.includes('Cancelled') || error?.code === 'Cancelled') {
+      return
+    }
+    window.$notify?.error($t('platform.openai.codexDialog.gatewayProfileExportFailed', { error: error?.message || error }))
+  } finally {
+    isExportingGatewayProfiles.value = false
+  }
+}
+
 const loadServerStatus = async () => {
   const raw = await invoke('get_codex_server_status')
   const data = toCamel(raw)
@@ -598,13 +1543,117 @@ const loadAccessConfig = async () => {
   const raw = await invoke('get_codex_access_config')
   const data = toCamel(raw)
   const persistedApiKey = data.apiKey || ''
+  const persistedPublicBaseUrl = data.publicBaseUrl || ''
+  const localBaseUrl = data.localBaseUrl || `http://127.0.0.1:${SHARED_PORT}/v1`
   accessConfig.value = {
     serverUrl: data.serverUrl || `http://127.0.0.1:${SHARED_PORT}`,
+    localBaseUrl,
+    publicBaseUrl: persistedPublicBaseUrl,
+    baseUrl: data.baseUrl || persistedPublicBaseUrl || localBaseUrl,
     apiKey: persistedApiKey
   }
   if (!isApiKeyDirty.value || apiKeyInput.value === persistedApiKey) {
     apiKeyInput.value = persistedApiKey
     isApiKeyDirty.value = false
+  }
+  if (!isPublicBaseUrlDirty.value || publicBaseUrlInput.value === persistedPublicBaseUrl) {
+    publicBaseUrlInput.value = persistedPublicBaseUrl
+    isPublicBaseUrlDirty.value = false
+  }
+}
+
+const loadRelayHealth = async () => {
+  try {
+    const raw = await invoke('get_codex_relay_health_status')
+    relayHealth.value = normalizeRelayHealth(raw)
+  } catch {
+    relayHealth.value = normalizeRelayHealth(null)
+  }
+}
+
+const getRelayStatusText = () => {
+  switch (relayHealth.value?.overall?.state) {
+    case 'healthy':
+      return $t('platform.openai.codexDialog.relayStatusHealthy')
+    case 'local_down':
+      return $t('platform.openai.codexDialog.relayStatusLocalDown')
+    case 'public_down':
+      return $t('platform.openai.codexDialog.relayStatusPublicDown')
+    case 'in_progress':
+      return $t('platform.openai.codexDialog.relayStatusInProgress')
+    default:
+      return $t('platform.openai.codexDialog.relayStatusUnknown')
+  }
+}
+
+const getRelayBadgeClass = () => {
+  switch (relayHealth.value?.overall?.state) {
+    case 'healthy':
+      return 'badge--success-tech'
+    case 'local_down':
+      return 'badge--danger-tech'
+    case 'public_down':
+      return 'badge--warning-tech'
+    case 'in_progress':
+      return 'badge--warning-tech'
+    default:
+      return 'badge--warning-tech'
+  }
+}
+
+const buildRelayMetaPart = (labelKey, ts) => {
+  if (!ts) return ''
+  return $t(labelKey, { value: formatTs(ts) })
+}
+
+const getRelayLayerSummary = (layer) => {
+  if (layer?.lastError) return layer.lastError
+  if (layer?.healthy) return $t('platform.openai.codexDialog.relayLayerHealthy')
+  return $t('platform.openai.codexDialog.relayLayerUnknown')
+}
+
+const getRelayLayerMeta = (layer) => {
+  const parts = [
+    buildRelayMetaPart('platform.openai.codexDialog.relayLastChecked', layer?.lastCheckedAt),
+    buildRelayMetaPart('platform.openai.codexDialog.relayLastSuccess', layer?.lastSuccessAt)
+  ].filter(Boolean)
+
+  if (layer?.lastRepairResult) {
+    parts.push($t('platform.openai.codexDialog.relayLastRepair', { value: layer.lastRepairResult }))
+  }
+  if (layer?.cooldownUntil) {
+    parts.push($t('platform.openai.codexDialog.relayCooldownUntil', { value: formatTs(layer.cooldownUntil) }))
+  }
+
+  return parts.join(' · ') || $t('platform.openai.codexDialog.relayLayerUnknown')
+}
+
+const refreshRelayHealth = async () => {
+  if (isRefreshingRelay.value) return
+  isRefreshingRelay.value = true
+  try {
+    const raw = await invoke('refresh_codex_relay_health_status')
+    relayHealth.value = normalizeRelayHealth(raw)
+    await loadAccessConfig()
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.relayRefreshFailed', { error: error?.message || error }))
+  } finally {
+    isRefreshingRelay.value = false
+  }
+}
+
+const repairRelayHealth = async () => {
+  if (isRepairingRelay.value) return
+  isRepairingRelay.value = true
+  try {
+    const raw = await invoke('repair_codex_relay_health')
+    relayHealth.value = normalizeRelayHealth(raw)
+    await Promise.all([loadAccessConfig(), loadServerStatus()])
+    window.$notify?.success($t('platform.openai.codexDialog.relayRepairSuccess'))
+  } catch (error) {
+    window.$notify?.error($t('platform.openai.codexDialog.relayRepairFailed', { error: error?.message || error }))
+  } finally {
+    isRepairingRelay.value = false
   }
 }
 
@@ -698,6 +1747,11 @@ const getLogAccountLabel = () => {
   return account?.email || logAccountFilter.value
 }
 
+const selectMemberScope = async (value, close) => {
+  selectedMemberCode.value = value
+  close()
+}
+
 const selectLogRange = async (value, close) => {
   logRange.value = value
   close()
@@ -728,13 +1782,17 @@ watch(logModelFilter, () => {
 })
 
 const loadPeriodStats = async () => {
-  const raw = await invoke('get_codex_period_stats_from_storage')
+  const raw = await invoke('get_codex_period_stats_from_storage', {
+    memberCode: currentMemberScopeParam()
+  })
   periodStats.value = toCamel(raw)
 }
 
 const loadAllTimeStats = async () => {
   try {
-    const raw = await invoke('get_codex_all_time_stats')
+    const raw = await invoke('get_codex_all_time_stats', {
+      memberCode: currentMemberScopeParam()
+    })
     allTimeStats.value = toCamel(raw)
   } catch {
     allTimeStats.value = { requests: 0, tokens: 0 }
@@ -744,10 +1802,16 @@ const loadAllTimeStats = async () => {
 const loadDailyStats = async () => {
   isLoadingChart.value = true
   try {
-    const raw = await invoke('get_codex_daily_stats_from_storage', { days: 30 })
-    dailyStats.value = toCamel(raw).stats || []
+    const raw = await invoke('get_codex_daily_stats_from_storage', {
+      days: 30,
+      memberCode: currentMemberScopeParam()
+    })
+    const data = toCamel(raw)
+    dailyStats.value = data.stats || []
+    dailyStatsSeries.value = Array.isArray(data.series) ? data.series : []
   } catch {
     dailyStats.value = []
+    dailyStatsSeries.value = []
   } finally {
     isLoadingChart.value = false
   }
@@ -763,7 +1827,8 @@ const loadLogs = async () => {
       endTs: range.endTs,
       model: logModelFilter.value.trim() || null,
       status: logStatusFilter.value || null,
-      accountId: logAccountFilter.value.trim() || null
+      accountId: logAccountFilter.value.trim() || null,
+      memberCode: currentMemberScopeParam()
     }
     const raw = await invoke('query_codex_logs_from_storage', { query })
     logPage.value = toCamel(raw)
@@ -793,15 +1858,23 @@ const saveAccessConfig = async () => {
   isSavingConfig.value = true
   try {
     const raw = await invoke('set_codex_access_config', {
-      apiKey: apiKeyInput.value
+      apiKey: apiKeyInput.value,
+      publicBaseUrl: publicBaseUrlInput.value
     })
     const data = toCamel(raw)
+    const persistedPublicBaseUrl = data.publicBaseUrl || ''
+    const localBaseUrl = data.localBaseUrl || accessConfig.value.localBaseUrl
     accessConfig.value = {
       serverUrl: data.serverUrl || accessConfig.value.serverUrl,
+      localBaseUrl,
+      publicBaseUrl: persistedPublicBaseUrl,
+      baseUrl: data.baseUrl || persistedPublicBaseUrl || localBaseUrl,
       apiKey: data.apiKey || ''
     }
+    publicBaseUrlInput.value = accessConfig.value.publicBaseUrl
     apiKeyInput.value = accessConfig.value.apiKey
     isApiKeyDirty.value = false
+    isPublicBaseUrlDirty.value = false
   } catch (error) {
     window.$notify?.error($t('platform.openai.codexDialog.saveConfigFailed', { error: error?.message || error }))
   } finally {
@@ -813,13 +1886,35 @@ const saveAccessConfig = async () => {
 watch(apiKeyInput, (newVal, oldVal) => {
   isApiKeyDirty.value = newVal !== (accessConfig.value.apiKey || '')
   if (newVal !== oldVal && isApiKeyDirty.value) {
-    saveApiKeyDebounced()
+    saveAccessConfigDebounced()
+  }
+})
+
+watch(publicBaseUrlInput, (newVal, oldVal) => {
+  isPublicBaseUrlDirty.value = newVal !== (accessConfig.value.publicBaseUrl || '')
+  if (newVal !== oldVal && isPublicBaseUrlDirty.value) {
+    saveAccessConfigDebounced()
+  }
+})
+
+watch(selectedMemberCode, async (newValue, oldValue) => {
+  if (newValue === oldValue) return
+  await Promise.all([loadPeriodStats(), loadAllTimeStats(), loadDailyStats(), reloadLogs()])
+})
+
+watch(memberScopeProfiles, (profiles) => {
+  if (selectedMemberCode.value && !profiles.some(profile => profile.memberCode === selectedMemberCode.value)) {
+    selectedMemberCode.value = ''
   }
 })
 
 onMounted(async () => {
+  unlistenRelayHealth = await listen('codex-relay-health-changed', (event) => {
+    relayHealth.value = normalizeRelayHealth(event.payload)
+  })
   // 打开面板时从账号存储重建号池，避免仅读内存快照导致与 OpenAI 列表不一致
   await refreshAllData({ refreshPool: true })
+  await loadGatewayProfiles()
   pollTimer = window.setInterval(() => {
     // 轮询时同步重建号池，否则主界面增删账号后此处仍显示旧池状态
     refreshAllData({ refreshPool: true, silent: true })
@@ -831,13 +1926,17 @@ onBeforeUnmount(() => {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
-  if (apiKeySaveTimer) {
-    clearTimeout(apiKeySaveTimer)
-    apiKeySaveTimer = null
+  if (accessConfigSaveTimer) {
+    clearTimeout(accessConfigSaveTimer)
+    accessConfigSaveTimer = null
   }
   if (modelFilterTimer) {
     clearTimeout(modelFilterTimer)
     modelFilterTimer = null
+  }
+  if (typeof unlistenRelayHealth === 'function') {
+    unlistenRelayHealth()
+    unlistenRelayHealth = null
   }
 })
 
@@ -854,7 +1953,10 @@ const toggleServer = async () => {
           poolStrategy: 'round-robin',
           logRequests: true,
           maxLogEntries: 3000,
-          apiKey: apiKeyInput.value || null
+          apiKey: apiKeyInput.value || null,
+          relay: {
+            publicBaseUrl: publicBaseUrlInput.value || ''
+          }
         }
       })
       window.$notify?.success($t('platform.openai.codexDialog.startSuccess'))
@@ -872,7 +1974,8 @@ const refreshAllData = async ({ refreshPool = false, silent = false } = {}) => {
     isLoading.value = true
   }
   try {
-    await Promise.all([loadServerStatus(), loadAccessConfig()])
+    await Promise.all([loadServerStatus(), loadRelayHealth()])
+    await loadAccessConfig()
     if (refreshPool) {
       try {
         const refreshed = await invoke('refresh_codex_pool')

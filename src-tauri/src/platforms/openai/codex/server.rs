@@ -10,19 +10,21 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use warp::http::{HeaderMap, Method, StatusCode};
 use warp::path::FullPath;
 use warp::{Filter, Rejection, Reply};
 
 use super::{
-    executor::{CodexExecutor, ForwardMeta, ForwardRequest},
+    executor::{CodexExecutor, ForwardMeta, ForwardRequest, map_upstream_path},
     logger::RequestLogger,
     models::{CodexError, RequestLog},
     pool::CodexPool,
     storage::CodexLogStorage,
 };
 use crate::AppState;
+use crate::core::gateway_access::GatewayAccessProfile;
 use crate::data::storage::common::traits::AccountStorage;
 
 // ==================== 不支持参数缓存 ====================
@@ -143,6 +145,8 @@ struct UsageStats {
     total_tokens: i64,
 }
 
+const CODEX_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Codex API 路由
 pub fn codex_routes_from_state(
     state: Arc<AppState>,
@@ -216,16 +220,24 @@ async fn handle_passthrough(
     }
 
     ensure_codex_enabled(&state)?;
-    validate_api_key(&state, &headers)?;
+    let gateway_profile = validate_api_key(&state, &headers)?;
 
     let (pool, executor, logger, storage) = get_runtime_or_reject(&state)?;
     let request_format = infer_request_format(&path).to_string();
     let request_model =
         extract_model_from_json_bytes(&body).unwrap_or_else(|| "unknown".to_string());
+    let fallback_upstream_path = map_upstream_path(&path).ok();
+    let forward_failure_log_metadata = build_upstream_log_metadata(
+        Some(path.as_str()),
+        fallback_upstream_path.as_deref(),
+        None,
+        None,
+    );
 
-    let is_responses = request_format == "openai-responses";
+    let is_responses = is_responses_family_path(&path);
+    let should_normalize_responses = should_normalize_responses_body(&path);
 
-    let (mut body, stream_forced) = if is_responses {
+    let (mut body, stream_forced) = if should_normalize_responses {
         let result = normalize_responses_body(&body);
         (result.body.unwrap_or(body), result.stream_forced)
     } else {
@@ -269,6 +281,8 @@ async fn handle_passthrough(
                     &request_model,
                     &request_format,
                     err_text.clone(),
+                    Some(&forward_failure_log_metadata),
+                    gateway_profile.as_ref(),
                 )
                 .await;
 
@@ -284,6 +298,12 @@ async fn handle_passthrough(
         let upstream_status = StatusCode::from_u16(upstream_response.status().as_u16())
             .unwrap_or(StatusCode::BAD_GATEWAY);
         let upstream_headers = upstream_response.headers().clone();
+        let upstream_log_metadata = build_upstream_log_metadata(
+            Some(meta.request_path.as_str()),
+            Some(meta.upstream_path.as_str()),
+            Some(upstream_status),
+            Some(&upstream_headers),
+        );
 
         // 如果是 402/403，异步更新数据库中的 forbidden 状态
         if upstream_status == StatusCode::PAYMENT_REQUIRED
@@ -299,7 +319,7 @@ async fn handle_passthrough(
         // 对于非流式响应，检查是否包含 "Unsupported parameter" 错误并自动重试
         if is_responses
             && retries < MAX_UNSUPPORTED_PARAM_RETRIES
-            && !is_event_stream(&upstream_headers)
+            && !is_event_stream(&upstream_headers, &path)
         {
             let peek_bytes = match upstream_response.bytes().await {
                 Ok(b) => b,
@@ -312,6 +332,8 @@ async fn handle_passthrough(
                         &request_model,
                         &request_format,
                         err_text.clone(),
+                        Some(&upstream_log_metadata),
+                        gateway_profile.as_ref(),
                     )
                     .await;
                     return Err(warp::reject::custom(CodexRejection::ExecutionError(
@@ -360,6 +382,8 @@ async fn handle_passthrough(
                 },
                 usage,
                 error_message,
+                Some(&upstream_log_metadata),
+                gateway_profile.as_ref(),
             );
             record_log(logger, storage, log).await;
 
@@ -369,7 +393,7 @@ async fn handle_passthrough(
         }
 
         // 流式响应或非 responses 格式
-        if is_event_stream(&upstream_headers) {
+        if is_event_stream(&upstream_headers, &path) {
             if stream_forced {
                 let response = destream_responses_sse(
                     upstream_status,
@@ -379,6 +403,8 @@ async fn handle_passthrough(
                     storage,
                     meta,
                     request_model,
+                    upstream_log_metadata.clone(),
+                    gateway_profile.clone(),
                 )
                 .await
                 .map_err(|e| warp::reject::custom(CodexRejection::InternalError(e)))?;
@@ -394,6 +420,8 @@ async fn handle_passthrough(
                 storage,
                 meta,
                 request_model,
+                upstream_log_metadata.clone(),
+                gateway_profile.clone(),
             )
             .map_err(|e| warp::reject::custom(CodexRejection::InternalError(e.to_string())))?;
             return Ok(Box::new(response) as Box<dyn Reply>);
@@ -410,6 +438,8 @@ async fn handle_passthrough(
                     &request_model,
                     &request_format,
                     err_text.clone(),
+                    Some(&upstream_log_metadata),
+                    gateway_profile.as_ref(),
                 )
                 .await;
                 return Err(warp::reject::custom(CodexRejection::ExecutionError(
@@ -444,6 +474,8 @@ async fn handle_passthrough(
             },
             usage,
             error_message,
+            Some(&upstream_log_metadata),
+            gateway_profile.as_ref(),
         );
         record_log(logger, storage, log).await;
 
@@ -463,55 +495,54 @@ async fn destream_responses_sse(
     storage: Option<Arc<CodexLogStorage>>,
     meta: ForwardMeta,
     request_model: String,
+    upstream_log_metadata: UpstreamLogMetadata,
+    gateway_profile: Option<GatewayAccessProfile>,
 ) -> Result<Response<Body>, String> {
     let mut stream = response.bytes_stream();
     let mut extractor = SseMetricsExtractor::default();
     let mut all_data = String::new();
 
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(bytes) => {
+    loop {
+        match next_stream_item(&mut stream).await {
+            Ok(Some(Ok(bytes))) => {
                 extractor.ingest_chunk(&bytes);
                 all_data.push_str(&String::from_utf8_lossy(&bytes));
             }
-            Err(err) => {
-                let err_text = format!("Failed to read upstream stream: {}", err);
-                pool.record_failure(&meta.account_id, None).await;
-                return Err(err_text);
+            Ok(Some(Err(err))) => {
+                extractor.record_stream_error(format!("Failed to read upstream stream: {}", err));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                extractor.record_stream_error(stream_idle_timeout_message());
+                break;
             }
         }
     }
-    extractor.finish();
+    let finalized = finalize_sse_metrics(status, request_model, &mut extractor);
 
     // 记录 usage
-    let usage = extractor.usage;
-    if status.is_success() && usage.total_tokens > 0 {
-        pool.record_usage(&meta.account_id, usage.total_tokens)
+    if finalized.log_status == "success" && finalized.usage.total_tokens > 0 {
+        pool.record_usage(&meta.account_id, finalized.usage.total_tokens)
             .await;
     }
 
-    let log_model = if request_model == "unknown" {
-        extractor.model.clone().unwrap_or(request_model.clone())
-    } else {
-        request_model.clone()
-    };
-    let error_message = if status.is_success() {
-        None
-    } else {
-        extractor.error_message.clone()
-    };
     let log = build_request_log(
         &meta,
-        log_model,
-        if status.is_success() {
-            "success"
-        } else {
-            "error"
-        },
-        usage,
-        error_message,
+        finalized.model,
+        finalized.log_status,
+        finalized.usage,
+        finalized.error_message.clone(),
+        Some(&upstream_log_metadata),
+        gateway_profile.as_ref(),
     );
     record_log(logger, storage, log).await;
+
+    if status.is_success() && finalized.log_status != "success" {
+        return Err(finalized
+            .error_message
+            .unwrap_or_else(|| "Failed to read upstream SSE stream".to_string()));
+    }
 
     // 从 SSE 事件中提取 response.completed 的 response 对象
     let response_json = extract_completed_response(&all_data)
@@ -600,6 +631,8 @@ fn build_streaming_response_with_metrics(
     storage: Option<Arc<CodexLogStorage>>,
     meta: ForwardMeta,
     request_model: String,
+    upstream_log_metadata: UpstreamLogMetadata,
+    gateway_profile: Option<GatewayAccessProfile>,
 ) -> Result<Response<Body>, String> {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers.iter() {
@@ -614,18 +647,22 @@ fn build_streaming_response_with_metrics(
 
     tokio::spawn(async move {
         let mut extractor = SseMetricsExtractor::default();
+        let mut stream_error_sent = false;
+        let mut downstream_closed = false;
 
-        while let Some(chunk) = upstream_stream.next().await {
-            match chunk {
-                Ok(bytes) => {
+        loop {
+            match next_stream_item(&mut upstream_stream).await {
+                Ok(Some(Ok(bytes))) => {
                     extractor.ingest_chunk(&bytes);
                     if tx.send(Ok(bytes)).await.is_err() {
+                        downstream_closed = true;
                         break;
                     }
                 }
-                Err(err) => {
+                Ok(Some(Err(err))) => {
                     let err_text = format!("Failed to read upstream stream chunk: {}", err);
-                    extractor.error_message.get_or_insert(err_text.clone());
+                    extractor.record_stream_error(err_text.clone());
+                    stream_error_sent = true;
                     let _ = tx
                         .send(Err(std::io::Error::new(
                             std::io::ErrorKind::Other,
@@ -634,36 +671,63 @@ fn build_streaming_response_with_metrics(
                         .await;
                     break;
                 }
+                Ok(None) => break,
+                Err(_) => {
+                    let err_text = stream_idle_timeout_message();
+                    extractor.record_stream_error(err_text.clone());
+                    stream_error_sent = true;
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err_text,
+                        )))
+                        .await;
+                    break;
+                }
             }
         }
 
-        extractor.finish();
-        let usage = extractor.usage;
-        if status.is_success() && usage.total_tokens > 0 {
-            pool.record_usage(&meta.account_id, usage.total_tokens)
+        if downstream_closed {
+            let finalized = finalize_sse_metrics(status, request_model, &mut extractor);
+            let log = build_request_log(
+                &meta,
+                finalized.model,
+                "cancelled",
+                finalized.usage,
+                Some("Downstream client disconnected before stream completed".to_string()),
+                Some(&upstream_log_metadata),
+                gateway_profile.as_ref(),
+            );
+            record_log(logger, storage, log).await;
+            return;
+        }
+
+        let finalized = finalize_sse_metrics(status, request_model, &mut extractor);
+        if status.is_success() && finalized.log_status != "success" && !stream_error_sent {
+            let err_text = finalized.error_message.clone().unwrap_or_else(|| {
+                "Upstream SSE stream closed before response.completed".to_string()
+            });
+            let _ = tx
+                .send(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    err_text,
+                )))
                 .await;
         }
 
-        let log_model = if request_model == "unknown" {
-            extractor.model.unwrap_or(request_model)
-        } else {
-            request_model
-        };
-        let error_message = if status.is_success() {
-            None
-        } else {
-            extractor.error_message
-        };
+        if finalized.log_status == "success" && finalized.usage.total_tokens > 0 {
+            pool.record_usage(&meta.account_id, finalized.usage.total_tokens)
+                .await;
+        }
+
         let log = build_request_log(
             &meta,
-            log_model,
-            if status.is_success() {
-                "success"
-            } else {
-                "error"
-            },
-            usage,
-            error_message,
+            finalized.model,
+            finalized.log_status,
+            finalized.usage,
+            finalized.error_message,
+            Some(&upstream_log_metadata),
+            gateway_profile.as_ref(),
         );
         record_log(logger, storage, log).await;
     });
@@ -679,6 +743,7 @@ struct SseMetricsExtractor {
     usage: UsageStats,
     model: Option<String>,
     error_message: Option<String>,
+    completed: bool,
 }
 
 impl SseMetricsExtractor {
@@ -706,14 +771,25 @@ impl SseMetricsExtractor {
         }
     }
 
+    fn record_stream_error(&mut self, message: String) {
+        self.error_message.get_or_insert(message);
+    }
+
     fn parse_event_block(&mut self, block: &str) {
         let mut data_lines = Vec::new();
+        let mut event_type = None;
 
         for line in block.lines() {
             let line = line.trim_start();
-            if let Some(rest) = line.strip_prefix("data:") {
+            if let Some(rest) = line.strip_prefix("event:") {
+                event_type = Some(rest.trim());
+            } else if let Some(rest) = line.strip_prefix("data:") {
                 data_lines.push(rest.trim_start());
             }
+        }
+
+        if is_completion_event(event_type, None) {
+            self.completed = true;
         }
 
         if data_lines.is_empty() {
@@ -740,6 +816,10 @@ impl SseMetricsExtractor {
                 .or_else(|| value.get("model"))
                 .and_then(|v| v.as_str())
                 .map(|v| v.to_string());
+        }
+
+        if is_completion_event(None, Some(value)) {
+            self.completed = true;
         }
 
         // 提取 usage - ChatGPT Codex 流式响应中 usage 在 response.completed 事件的 response.usage 下
@@ -775,16 +855,110 @@ impl SseMetricsExtractor {
 
         // 提取错误信息
         if self.error_message.is_none() {
-            self.error_message = value
-                .pointer("/response/error/message")
-                .or_else(|| value.pointer("/error/message"))
-                .or_else(|| value.get("message"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(|v| v.to_string());
+            self.error_message = extract_sse_error_message(value);
         }
     }
+}
+
+#[derive(Debug)]
+struct FinalizedSseMetrics {
+    usage: UsageStats,
+    model: String,
+    log_status: &'static str,
+    error_message: Option<String>,
+}
+
+fn finalize_sse_metrics(
+    status: StatusCode,
+    request_model: String,
+    extractor: &mut SseMetricsExtractor,
+) -> FinalizedSseMetrics {
+    extractor.finish();
+
+    if status.is_success() && !extractor.completed && extractor.error_message.is_none() {
+        extractor.error_message =
+            Some("Upstream SSE stream closed before response.completed".to_string());
+    }
+
+    let log_status =
+        if status.is_success() && extractor.completed && extractor.error_message.is_none() {
+            "success"
+        } else {
+            "error"
+        };
+
+    let model = if request_model == "unknown" {
+        extractor.model.clone().unwrap_or(request_model)
+    } else {
+        request_model
+    };
+
+    let error_message = if log_status == "success" {
+        None
+    } else {
+        extractor.error_message.clone()
+    };
+
+    FinalizedSseMetrics {
+        usage: extractor.usage,
+        model,
+        log_status,
+        error_message,
+    }
+}
+
+async fn next_stream_item<S, T, E>(
+    stream: &mut S,
+) -> Result<Option<Result<T, E>>, tokio::time::error::Elapsed>
+where
+    S: futures::Stream<Item = Result<T, E>> + Unpin,
+{
+    tokio::time::timeout(CODEX_STREAM_IDLE_TIMEOUT, stream.next()).await
+}
+
+fn stream_idle_timeout_message() -> String {
+    format!(
+        "Upstream SSE stream idle timeout after {}s without data",
+        CODEX_STREAM_IDLE_TIMEOUT.as_secs()
+    )
+}
+
+fn is_completion_event(event_type: Option<&str>, value: Option<&Value>) -> bool {
+    matches!(event_type, Some("response.completed" | "response.done"))
+        || matches!(
+            value
+                .and_then(|payload| payload.get("type"))
+                .and_then(Value::as_str),
+            Some("response.completed" | "response.done")
+        )
+}
+
+fn extract_sse_error_message(value: &Value) -> Option<String> {
+    if let Some(message) = value
+        .pointer("/response/error/message")
+        .or_else(|| value.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return Some(message.to_string());
+    }
+
+    let payload_type = value.get("type").and_then(Value::as_str);
+    let generic_message_is_error = value.pointer("/response/error").is_some()
+        || value.get("error").is_some()
+        || matches!(payload_type, Some(kind) if kind.contains("error") || kind.contains("failed"));
+
+    if generic_message_is_error {
+        return value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string);
+    }
+
+    None
 }
 
 fn build_buffered_response(
@@ -820,13 +994,32 @@ fn should_strip_response_header(header_name: &str) -> bool {
     )
 }
 
-fn is_event_stream(headers: &HeaderMap) -> bool {
-    // ChatGPT Codex API 默认返回 SSE 格式，即使没有设置 content-type
+fn is_event_stream(headers: &HeaderMap, path: &str) -> bool {
+    // 普通 /responses 缺少 content-type 时，按 ChatGPT Codex 的 SSE 默认处理；
+    // /responses/compact 与 /memories/trace_summarize 都是一次性 JSON，不能在缺头时误判为 SSE。
     headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
-        .unwrap_or(true) // 当 content-type 缺失时，默认假设为 SSE
+        .unwrap_or_else(|| is_streaming_responses_path(path))
+}
+
+fn is_responses_family_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/responses"
+            | "/backend-api/codex/responses"
+            | "/v1/responses/compact"
+            | "/backend-api/codex/responses/compact"
+    )
+}
+
+fn is_streaming_responses_path(path: &str) -> bool {
+    matches!(path, "/v1/responses" | "/backend-api/codex/responses")
+}
+
+fn should_normalize_responses_body(path: &str) -> bool {
+    is_streaming_responses_path(path)
 }
 
 fn is_supported_proxy_path(path: &str) -> bool {
@@ -839,9 +1032,13 @@ fn is_supported_proxy_path(path: &str) -> bool {
 fn infer_request_format(path: &str) -> &'static str {
     if path.ends_with("/chat/completions") {
         "openai-chat"
+    } else if path.ends_with("/responses/compact") {
+        "openai-responses-compact"
+    } else if path.ends_with("/memories/trace_summarize") {
+        "openai-memories-trace-summarize"
     } else if path.ends_with("/messages") {
         "claude"
-    } else if path.contains("/responses") {
+    } else if path.ends_with("/responses") {
         "openai-responses"
     } else {
         "passthrough"
@@ -856,7 +1053,7 @@ struct NormalizeResult {
     stream_forced: bool,
 }
 
-/// 规范化 Responses API 请求体，使其兼容 ChatGPT Codex 后端：
+/// 规范化流式 Responses API 请求体，使其兼容 ChatGPT Codex 后端：
 /// - 将字符串 `input` 转换为消息对象数组
 /// - 补充缺失的 `instructions` 字段
 /// - 强制 `stream: true`
@@ -1046,13 +1243,140 @@ fn to_i64(value: Option<&Value>) -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct GatewayProfileLogMetadata {
+    gateway_profile_id: Option<String>,
+    gateway_profile_name: Option<String>,
+    member_code: Option<String>,
+    role_title: Option<String>,
+    display_label: Option<String>,
+    api_key_suffix: Option<String>,
+    color: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UpstreamLogMetadata {
+    request_path: Option<String>,
+    upstream_path: Option<String>,
+    upstream_status_code: Option<u16>,
+    upstream_request_id: Option<String>,
+    upstream_cf_ray: Option<String>,
+}
+
+fn trimmed_profile_value(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn build_gateway_profile_display_label(
+    name: Option<&str>,
+    member_code: Option<&str>,
+    role_title: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+
+    if let Some(name) = trimmed_profile_value(name) {
+        parts.push(name);
+    }
+    if let Some(member_code) = trimmed_profile_value(member_code) {
+        parts.push(member_code);
+    }
+    if let Some(role_title) = trimmed_profile_value(role_title) {
+        parts.push(role_title);
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn extract_gateway_api_key_suffix(api_key: &str) -> Option<String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    trimmed
+        .rsplit('-')
+        .next()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn build_gateway_profile_log_metadata(
+    gateway_profile: Option<&GatewayAccessProfile>,
+) -> GatewayProfileLogMetadata {
+    let Some(profile) = gateway_profile else {
+        return GatewayProfileLogMetadata::default();
+    };
+
+    let gateway_profile_name = trimmed_profile_value(Some(profile.name.as_str()));
+    let member_code = trimmed_profile_value(profile.member_code.as_deref());
+    let role_title = trimmed_profile_value(profile.role_title.as_deref());
+
+    GatewayProfileLogMetadata {
+        gateway_profile_id: trimmed_profile_value(Some(profile.id.as_str())),
+        gateway_profile_name: gateway_profile_name.clone(),
+        member_code: member_code.clone(),
+        role_title: role_title.clone(),
+        display_label: build_gateway_profile_display_label(
+            gateway_profile_name.as_deref(),
+            member_code.as_deref(),
+            role_title.as_deref(),
+        ),
+        api_key_suffix: extract_gateway_api_key_suffix(&profile.api_key),
+        color: trimmed_profile_value(profile.color.as_deref()),
+    }
+}
+
+fn extract_header_text(headers: &HeaderMap, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(value) = headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
+    }
+
+    None
+}
+
+fn build_upstream_log_metadata(
+    request_path: Option<&str>,
+    upstream_path: Option<&str>,
+    status: Option<StatusCode>,
+    headers: Option<&HeaderMap>,
+) -> UpstreamLogMetadata {
+    UpstreamLogMetadata {
+        request_path: trimmed_profile_value(request_path),
+        upstream_path: trimmed_profile_value(upstream_path),
+        upstream_status_code: status.map(|status| status.as_u16()),
+        upstream_request_id: headers.and_then(|headers| {
+            extract_header_text(headers, &["x-request-id", "x-oai-request-id"])
+        }),
+        upstream_cf_ray: headers.and_then(|headers| extract_header_text(headers, &["cf-ray"])),
+    }
+}
+
 fn build_request_log(
     meta: &ForwardMeta,
     model: String,
     status: &str,
     usage: UsageStats,
     error_message: Option<String>,
+    upstream_log_metadata: Option<&UpstreamLogMetadata>,
+    gateway_profile: Option<&GatewayAccessProfile>,
 ) -> RequestLog {
+    let metadata = build_gateway_profile_log_metadata(gateway_profile);
+    let upstream = upstream_log_metadata.cloned().unwrap_or_default();
+
     RequestLog {
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now().timestamp(),
@@ -1066,6 +1390,18 @@ fn build_request_log(
         status: status.to_string(),
         error_message,
         request_duration_ms: Some(meta.started_at.elapsed().as_millis() as i64),
+        request_path: upstream.request_path,
+        upstream_path: upstream.upstream_path,
+        upstream_status_code: upstream.upstream_status_code,
+        upstream_request_id: upstream.upstream_request_id,
+        upstream_cf_ray: upstream.upstream_cf_ray,
+        gateway_profile_id: metadata.gateway_profile_id,
+        gateway_profile_name: metadata.gateway_profile_name,
+        member_code: metadata.member_code,
+        role_title: metadata.role_title,
+        display_label: metadata.display_label,
+        api_key_suffix: metadata.api_key_suffix,
+        color: metadata.color,
     }
 }
 
@@ -1112,7 +1448,11 @@ async fn add_failed_log(
     model: &str,
     format: &str,
     error: String,
+    upstream_log_metadata: Option<&UpstreamLogMetadata>,
+    gateway_profile: Option<&GatewayAccessProfile>,
 ) {
+    let metadata = build_gateway_profile_log_metadata(gateway_profile);
+    let upstream = upstream_log_metadata.cloned().unwrap_or_default();
     let log = RequestLog {
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now().timestamp(),
@@ -1126,6 +1466,18 @@ async fn add_failed_log(
         status: "error".to_string(),
         error_message: Some(error),
         request_duration_ms: None,
+        request_path: upstream.request_path,
+        upstream_path: upstream.upstream_path,
+        upstream_status_code: upstream.upstream_status_code,
+        upstream_request_id: upstream.upstream_request_id,
+        upstream_cf_ray: upstream.upstream_cf_ray,
+        gateway_profile_id: metadata.gateway_profile_id,
+        gateway_profile_name: metadata.gateway_profile_name,
+        member_code: metadata.member_code,
+        role_title: metadata.role_title,
+        display_label: metadata.display_label,
+        api_key_suffix: metadata.api_key_suffix,
+        color: metadata.color,
     };
     let mut guard = logger.write().await;
     guard.add_log(log.clone());
@@ -1185,22 +1537,29 @@ fn get_runtime_or_reject(
     Ok((pool, executor, logger, storage))
 }
 
-fn validate_api_key(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), Rejection> {
-    let configured_key = state
-        .codex_server_config
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|cfg| cfg.api_key.as_ref())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
+fn validate_api_key(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Result<Option<GatewayAccessProfile>, Rejection> {
+    let profiles = crate::core::gateway_access::get_or_load_gateway_access_profiles(
+        &state.app_handle,
+        state.as_ref(),
+    )
+    .map_err(|err| {
+        warp::reject::custom(CodexRejection::InternalError(format!(
+            "Failed to load gateway access profiles: {}",
+            err
+        )))
+    })?;
 
-    // API Key 必须设置，未设置则拒绝请求
-    let Some(expected) = configured_key else {
+    if profiles
+        .list_by_target(crate::core::gateway_access::GatewayTarget::Codex)
+        .is_empty()
+    {
         return Err(warp::reject::custom(CodexRejection::ExecutionError(
             "Unauthorized: API key not configured".to_string(),
         )));
-    };
+    }
 
     let mut candidates: Vec<&str> = Vec::new();
 
@@ -1219,8 +1578,10 @@ fn validate_api_key(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), Re
         candidates.push(key);
     }
 
-    if candidates.into_iter().any(|provided| provided == expected) {
-        return Ok(());
+    for provided in candidates {
+        if let Some(profile) = profiles.find_by_key(provided).cloned() {
+            return Ok(Some(profile));
+        }
     }
 
     Err(warp::reject::custom(CodexRejection::ExecutionError(
@@ -1288,3 +1649,136 @@ pub enum CodexRejection {
 }
 
 impl warp::reject::Reject for CodexRejection {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warp::http::HeaderValue;
+
+    #[test]
+    fn sse_extractor_marks_completed_stream_as_success() {
+        let mut extractor = SseMetricsExtractor::default();
+        extractor.ingest_chunk(&Bytes::from_static(
+            b"event: response.completed\ndata: {\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n",
+        ));
+
+        let finalized = finalize_sse_metrics(StatusCode::OK, "unknown".to_string(), &mut extractor);
+
+        assert_eq!(finalized.log_status, "success");
+        assert_eq!(finalized.model, "gpt-5");
+        assert_eq!(finalized.usage.total_tokens, 3);
+        assert_eq!(finalized.error_message, None);
+    }
+
+    #[test]
+    fn sse_extractor_marks_missing_completion_as_error() {
+        let mut extractor = SseMetricsExtractor::default();
+        extractor.ingest_chunk(&Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        ));
+
+        let finalized = finalize_sse_metrics(StatusCode::OK, "gpt-5".to_string(), &mut extractor);
+
+        assert_eq!(finalized.log_status, "error");
+        assert_eq!(
+            finalized.error_message.as_deref(),
+            Some("Upstream SSE stream closed before response.completed")
+        );
+    }
+
+    #[test]
+    fn sse_extractor_ignores_generic_message_without_error_context() {
+        let mut extractor = SseMetricsExtractor::default();
+        extractor.ingest_chunk(&Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"message\":\"hello\"}\n\n",
+        ));
+
+        assert_eq!(extractor.error_message, None);
+    }
+
+    #[test]
+    fn normalize_responses_body_only_applies_to_streaming_responses_endpoint() {
+        assert!(should_normalize_responses_body("/v1/responses"));
+        assert!(should_normalize_responses_body(
+            "/backend-api/codex/responses"
+        ));
+        assert!(!should_normalize_responses_body("/v1/responses/compact"));
+        assert!(!should_normalize_responses_body(
+            "/v1/memories/trace_summarize"
+        ));
+    }
+
+    #[test]
+    fn event_stream_defaults_to_sse_only_for_streaming_responses_path() {
+        let headers = HeaderMap::new();
+
+        assert!(is_event_stream(&headers, "/v1/responses"));
+        assert!(!is_event_stream(&headers, "/v1/responses/compact"));
+        assert!(!is_event_stream(&headers, "/v1/memories/trace_summarize"));
+    }
+
+    #[test]
+    fn event_stream_respects_explicit_content_type_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        assert!(!is_event_stream(&headers, "/v1/responses"));
+
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        assert!(is_event_stream(&headers, "/v1/responses/compact"));
+    }
+
+    #[test]
+    fn infer_request_format_distinguishes_compact_and_memory_endpoints() {
+        assert_eq!(infer_request_format("/v1/responses"), "openai-responses");
+        assert_eq!(
+            infer_request_format("/v1/responses/compact"),
+            "openai-responses-compact"
+        );
+        assert_eq!(
+            infer_request_format("/v1/memories/trace_summarize"),
+            "openai-memories-trace-summarize"
+        );
+    }
+
+    #[test]
+    fn responses_family_includes_compact_endpoint() {
+        assert!(is_responses_family_path("/v1/responses"));
+        assert!(is_responses_family_path("/v1/responses/compact"));
+        assert!(!is_responses_family_path("/v1/memories/trace_summarize"));
+    }
+
+    #[test]
+    fn upstream_log_metadata_extracts_status_and_identity_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-oai-request-id",
+            HeaderValue::from_static("req-upstream-123"),
+        );
+        headers.insert("cf-ray", HeaderValue::from_static("ray-upstream-456"));
+
+        let metadata = build_upstream_log_metadata(
+            Some("/v1/responses"),
+            Some("/backend-api/codex/responses"),
+            Some(StatusCode::BAD_GATEWAY),
+            Some(&headers),
+        );
+
+        assert_eq!(metadata.request_path.as_deref(), Some("/v1/responses"));
+        assert_eq!(
+            metadata.upstream_path.as_deref(),
+            Some("/backend-api/codex/responses")
+        );
+        assert_eq!(metadata.upstream_status_code, Some(502));
+        assert_eq!(
+            metadata.upstream_request_id.as_deref(),
+            Some("req-upstream-123")
+        );
+        assert_eq!(
+            metadata.upstream_cf_ray.as_deref(),
+            Some("ray-upstream-456")
+        );
+    }
+}

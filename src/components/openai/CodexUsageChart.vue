@@ -1,16 +1,20 @@
 <template>
   <div class="rounded-lg border border-border bg-muted/10 p-3 h-[280px] flex flex-col">
-    <div class="flex justify-between items-center mb-2 shrink-0">
-      <h4 class="text-[13px] font-semibold text-text-secondary m-0">{{ $t('platform.openai.codexDialog.monthlyTrend') }}</h4>
-      <div class="flex items-center gap-3 text-[11px]">
+    <div class="mb-2 flex shrink-0 items-center justify-between gap-2">
+      <div class="flex min-w-0 items-center gap-2">
+        <h4 class="m-0 text-[13px] font-semibold text-text-secondary">{{ $t('platform.openai.codexDialog.monthlyTrend') }}</h4>
+        <span v-if="scopeLabel" class="badge badge--sm truncate max-w-[180px]">{{ scopeLabel }}</span>
+      </div>
+      <div class="flex flex-wrap items-center justify-end gap-3 text-[11px]">
         <button
+          v-if="!isMultiSeries"
           class="flex items-center gap-1 transition-opacity hover:opacity-70"
           :class="activeMetric === 'both' ? 'opacity-100' : 'opacity-40'"
           @click="activeMetric = 'both'"
         >
           <span class="flex items-center gap-1">
-            <span class="w-2 h-2 rounded-full bg-[#4c6ef5]"></span>
-            <span class="w-2 h-2 rounded-full bg-[#f783ac]"></span>
+            <span class="h-2 w-2 rounded-full bg-[#4c6ef5]"></span>
+            <span class="h-2 w-2 rounded-full bg-[#f783ac]"></span>
           </span>
           {{ $t('platform.openai.codexDialog.requests') }}/{{ $t('platform.openai.codexDialog.tokens') }}
         </button>
@@ -19,7 +23,7 @@
           :class="activeMetric === 'requests' ? 'opacity-100' : 'opacity-40'"
           @click="activeMetric = 'requests'"
         >
-          <span class="w-2.5 h-2.5 rounded-full bg-[#4c6ef5]"></span>
+          <span class="h-2.5 w-2.5 rounded-full bg-[#4c6ef5]"></span>
           {{ $t('platform.openai.codexDialog.requests') }}
         </button>
         <button
@@ -27,24 +31,38 @@
           :class="activeMetric === 'tokens' ? 'opacity-100' : 'opacity-40'"
           @click="activeMetric = 'tokens'"
         >
-          <span class="w-2.5 h-2.5 rounded-full bg-[#f783ac]"></span>
+          <span class="h-2.5 w-2.5 rounded-full bg-[#f783ac]"></span>
           {{ $t('platform.openai.codexDialog.tokens') }}
         </button>
       </div>
     </div>
 
-    <div v-if="loading && !chartData" class="flex-1 flex flex-col items-center justify-center gap-2 text-text-muted">
+    <div
+      v-if="isMultiSeries && chartLegendItems.length > 0"
+      class="mb-2 flex max-h-[48px] shrink-0 flex-wrap gap-2 overflow-y-auto pr-1"
+    >
+      <span
+        v-for="item in chartLegendItems"
+        :key="item.key"
+        class="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/70 px-2 py-1 text-[11px] text-text-secondary"
+      >
+        <span class="h-2 w-2 rounded-full" :style="{ backgroundColor: item.color }"></span>
+        <span class="truncate max-w-[120px]">{{ item.label }}</span>
+      </span>
+    </div>
+
+    <div v-if="loading && !hasRenderableData" class="flex flex-1 flex-col items-center justify-center gap-2 text-text-muted">
       <span class="spinner spinner--sm"></span>
     </div>
 
-    <div v-else-if="!chartData || chartData.length === 0" class="flex-1 flex flex-col items-center justify-center gap-2 text-text-muted">
+    <div v-else-if="!hasRenderableData" class="flex flex-1 flex-col items-center justify-center gap-2 text-text-muted">
       <svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor" class="opacity-50">
         <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z"/>
       </svg>
       <p class="m-0 text-[12px]">{{ $t('platform.openai.codexDialog.noData') }}</p>
     </div>
 
-    <div v-else class="flex-1 min-h-0 relative">
+    <div v-else class="relative min-h-0 flex-1">
       <Line :key="chartKey" :data="lineChartData" :options="chartOptions" />
     </div>
   </div>
@@ -52,10 +70,26 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Line } from 'vue-chartjs'
 import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend } from 'chart.js'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend)
+
+const { t: $t } = useI18n()
+
+const DEFAULT_SERIES_COLORS = [
+  '#4c6ef5',
+  '#12b886',
+  '#f783ac',
+  '#f59f00',
+  '#228be6',
+  '#e8590c',
+  '#2f9e44',
+  '#ae3ec9',
+  '#0ca678',
+  '#c2255c'
+]
 
 const props = defineProps({
   loading: {
@@ -65,13 +99,25 @@ const props = defineProps({
   chartData: {
     type: Array,
     default: () => []
+  },
+  memberSeries: {
+    type: Array,
+    default: () => []
+  },
+  scopeLabel: {
+    type: String,
+    default: ''
   }
 })
 
-const activeMetric = ref('both') // 'requests' | 'tokens' | 'both'
-
+const activeMetric = ref('both')
 const chartKey = ref(0)
 const currentTheme = ref('light')
+
+const isMultiSeries = computed(() => Array.isArray(props.memberSeries) && props.memberSeries.length > 0)
+
+const requestsLabel = computed(() => $t('platform.openai.codexDialog.requests'))
+const tokensLabel = computed(() => $t('platform.openai.codexDialog.tokens'))
 
 const readTheme = () => {
   if (typeof document === 'undefined') {
@@ -118,31 +164,109 @@ const formatLabel = (dateStr) => {
   return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
+const hashString = (value) => {
+  const source = String(value || '')
+  let hash = 0
+  for (let i = 0; i < source.length; i += 1) {
+    hash = (hash << 5) - hash + source.charCodeAt(i)
+    hash |= 0
+  }
+  return Math.abs(hash)
+}
+
+const resolveSeriesColor = (color, index, seed = '') => {
+  const value = String(color || '').trim()
+  if (value) return value
+  return DEFAULT_SERIES_COLORS[(hashString(seed || index) + index) % DEFAULT_SERIES_COLORS.length]
+}
+
+const chartDateSource = computed(() => {
+  if (isMultiSeries.value) {
+    const source = props.memberSeries.find(series => Array.isArray(series?.stats) && series.stats.length > 0)
+    return source?.stats || []
+  }
+  return Array.isArray(props.chartData) ? props.chartData : []
+})
+
+const hasRenderableData = computed(() => {
+  if (isMultiSeries.value) {
+    return props.memberSeries.some(series =>
+      Array.isArray(series?.stats) && series.stats.some(item => Number(item?.requests || 0) > 0 || Number(item?.tokens || 0) > 0)
+    )
+  }
+  return Array.isArray(props.chartData) && props.chartData.some(item => Number(item?.requests || 0) > 0 || Number(item?.tokens || 0) > 0)
+})
+
+const chartLegendItems = computed(() => {
+  if (!isMultiSeries.value) {
+    return []
+  }
+  return props.memberSeries.map((series, index) => ({
+    key: series.memberCode || `member-${index}`,
+    label: series.displayLabel || series.memberCode || `Member ${index + 1}`,
+    color: resolveSeriesColor(series.color, index, series.memberCode)
+  }))
+})
+
+const buildSingleDataset = ({ label, data, axisId, color, metricKey }) => ({
+  label,
+  data,
+  yAxisID: axisId,
+  borderColor: color,
+  backgroundColor: color,
+  borderWidth: 2,
+  tension: 0.3,
+  pointRadius: 2,
+  pointHoverRadius: 5,
+  fill: false,
+  metricKey
+})
+
 const lineChartData = computed(() => {
-  if (!props.chartData || props.chartData.length === 0) {
+  if (!hasRenderableData.value) {
     return { labels: [], datasets: [] }
   }
 
-  const labels = props.chartData.map(d => formatLabel(d.date))
-  const requests = props.chartData.map(d => d.requests || 0)
-  const tokens = props.chartData.map(d => d.tokens || 0)
+  const labels = chartDateSource.value.map(item => formatLabel(item.date))
+
+  if (isMultiSeries.value) {
+    const metricKey = activeMetric.value === 'tokens' ? 'tokens' : 'requests'
+    const axisId = metricKey === 'tokens' ? 'yTokens' : 'yRequests'
+    const datasets = props.memberSeries.map((series, index) => {
+      const color = resolveSeriesColor(series.color, index, series.memberCode)
+      return {
+        label: series.displayLabel || series.memberCode || `Member ${index + 1}`,
+        data: (Array.isArray(series.stats) ? series.stats : []).map(item => Number(item?.[metricKey] || 0)),
+        yAxisID: axisId,
+        borderColor: color,
+        backgroundColor: color,
+        borderWidth: 2,
+        tension: 0.28,
+        pointRadius: 1.5,
+        pointHoverRadius: 4,
+        fill: false,
+        metricKey,
+        memberCode: series.memberCode || ''
+      }
+    })
+
+    return { labels, datasets }
+  }
+
+  const requests = props.chartData.map(item => item.requests || 0)
+  const tokens = props.chartData.map(item => item.tokens || 0)
 
   if (activeMetric.value === 'requests') {
     return {
       labels,
       datasets: [
-        {
-          label: 'Requests',
+        buildSingleDataset({
+          label: requestsLabel.value,
           data: requests,
-          yAxisID: 'yRequests',
-          borderColor: '#4c6ef5',
-          backgroundColor: '#4c6ef5',
-          borderWidth: 2,
-          tension: 0.3,
-          pointRadius: 2,
-          pointHoverRadius: 5,
-          fill: false
-        }
+          axisId: 'yRequests',
+          color: '#4c6ef5',
+          metricKey: 'requests'
+        })
       ]
     }
   }
@@ -151,18 +275,13 @@ const lineChartData = computed(() => {
     return {
       labels,
       datasets: [
-        {
-          label: 'Tokens',
+        buildSingleDataset({
+          label: tokensLabel.value,
           data: tokens,
-          yAxisID: 'yTokens',
-          borderColor: '#f783ac',
-          backgroundColor: '#f783ac',
-          borderWidth: 2,
-          tension: 0.3,
-          pointRadius: 2,
-          pointHoverRadius: 5,
-          fill: false
-        }
+          axisId: 'yTokens',
+          color: '#f783ac',
+          metricKey: 'tokens'
+        })
       ]
     }
   }
@@ -170,30 +289,20 @@ const lineChartData = computed(() => {
   return {
     labels,
     datasets: [
-      {
-        label: 'Requests',
+      buildSingleDataset({
+        label: requestsLabel.value,
         data: requests,
-        yAxisID: 'yRequests',
-        borderColor: '#4c6ef5',
-        backgroundColor: '#4c6ef5',
-        borderWidth: 2,
-        tension: 0.3,
-        pointRadius: 2,
-        pointHoverRadius: 5,
-        fill: false
-      },
-      {
-        label: 'Tokens',
+        axisId: 'yRequests',
+        color: '#4c6ef5',
+        metricKey: 'requests'
+      }),
+      buildSingleDataset({
+        label: tokensLabel.value,
         data: tokens,
-        yAxisID: 'yTokens',
-        borderColor: '#f783ac',
-        backgroundColor: '#f783ac',
-        borderWidth: 2,
-        tension: 0.3,
-        pointRadius: 2,
-        pointHoverRadius: 5,
-        fill: false
-      }
+        axisId: 'yTokens',
+        color: '#f783ac',
+        metricKey: 'tokens'
+      })
     ]
   }
 })
@@ -202,7 +311,7 @@ const chartOptions = computed(() => {
   const palette = themePalette.value
   const isRequests = activeMetric.value === 'requests'
   const isTokens = activeMetric.value === 'tokens'
-  const isBoth = activeMetric.value === 'both'
+  const isBoth = !isMultiSeries.value && activeMetric.value === 'both'
 
   const createAxis = ({ position = 'left', display = true, drawOnChartArea = true }) => ({
     display,
@@ -250,7 +359,7 @@ const chartOptions = computed(() => {
           title: (items) => {
             if (items.length > 0) {
               const index = items[0].dataIndex
-              const data = props.chartData[index]
+              const data = chartDateSource.value[index]
               if (data) {
                 return data.date
               }
@@ -258,21 +367,15 @@ const chartOptions = computed(() => {
             return ''
           },
           label: (context) => {
-            const index = context.dataIndex
-            const data = props.chartData[index]
-            if (!data) return ''
+            const metricKey = context.dataset?.metricKey || 'requests'
+            const metricLabel = metricKey === 'tokens' ? tokensLabel.value : requestsLabel.value
+            const value = Number(context.raw || 0)
 
-            if (isRequests) {
-              return `Requests: ${formatNumber(data.requests)}`
-            }
-            if (isTokens) {
-              return `Tokens: ${formatNumber(data.tokens)}`
+            if (isMultiSeries.value) {
+              return `${context.dataset?.label || metricLabel} · ${metricLabel}: ${formatNumber(value)}`
             }
 
-            if (context.dataset?.label === 'Requests') {
-              return `Requests: ${formatNumber(data.requests)}`
-            }
-            return `Tokens: ${formatNumber(data.tokens)}`
+            return `${metricLabel}: ${formatNumber(value)}`
           }
         }
       }
@@ -299,7 +402,7 @@ const chartOptions = computed(() => {
       }),
       yTokens: createAxis({
         position: 'right',
-        display: isTokens || isBoth,
+        display: isTokens,
         drawOnChartArea: isBoth
       })
     }
@@ -329,10 +432,16 @@ onUnmounted(() => {
 })
 
 watch(currentTheme, () => {
-  chartKey.value++
+  chartKey.value += 1
 })
 
 watch(activeMetric, () => {
-  chartKey.value++
+  chartKey.value += 1
+})
+
+watch(isMultiSeries, (enabled) => {
+  if (enabled && activeMetric.value === 'both') {
+    activeMetric.value = 'requests'
+  }
 })
 </script>

@@ -70,28 +70,34 @@ fn get_proxy_config() -> Option<ProxyConfig> {
     None
 }
 
-/// 创建代理客户端，自动处理 Edge Function 代理
-pub fn create_proxy_client() -> Result<ProxyClient, String> {
+fn build_proxy_client<F>(client_factory: F) -> Result<ProxyClient, String>
+where
+    F: FnOnce(&ProxyConfig) -> Result<reqwest::Client, String>,
+{
     let proxy_config = try_load_proxy_config();
+    let default_config = ProxyConfig::default();
+    let active_config = proxy_config.as_ref().unwrap_or(&default_config);
+    let client = client_factory(active_config)?;
 
-    let client = if let Some(config) = &proxy_config {
-        config.create_client()?
-    } else {
-        ProxyConfig::default().create_client()?
-    };
-
-    // 如果配置了 CustomUrl，获取 Edge Function URL
-    let edge_function_url = if let Some(config) = proxy_config {
+    let edge_function_url = proxy_config.and_then(|config| {
         if config.enabled && config.proxy_type == ProxyType::CustomUrl {
             config.custom_url
         } else {
             None
         }
-    } else {
-        None
-    };
+    });
 
     Ok(ProxyClient::new(client, edge_function_url))
+}
+
+/// 创建代理客户端，自动处理 Edge Function 代理
+pub fn create_proxy_client() -> Result<ProxyClient, String> {
+    build_proxy_client(ProxyConfig::create_client)
+}
+
+/// 创建供 Codex SSE 使用的代理客户端，不设置 request timeout。
+pub fn create_codex_streaming_proxy_client() -> Result<ProxyClient, String> {
+    build_proxy_client(ProxyConfig::create_client_without_timeout)
 }
 
 /// 创建标准的 HTTP 客户端，自动加载代理配置

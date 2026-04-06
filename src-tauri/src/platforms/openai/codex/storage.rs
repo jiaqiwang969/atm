@@ -3,17 +3,44 @@
 //! 使用 SQLite 存储请求日志，支持高效的查询和筛选
 
 use rusqlite::{Connection, params};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::models::{
-    DailyStats, DailyStatsResponse, LogPage, LogQuery, ModelTokenStats, PeriodTokenStats,
-    RequestLog,
+    DailyStats, DailyStatsResponse, LogPage, LogQuery, MemberDailyStatsSeries, ModelTokenStats,
+    PeriodTokenStats, RequestLog,
 };
 
 /// 日志存储管理器
 #[derive(Debug)]
 pub struct CodexLogStorage {
     db_path: PathBuf,
+}
+
+fn normalize_member_code_filter(member_code: Option<&str>) -> Option<String> {
+    member_code.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn escape_sql_text(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn normalize_optional_db_text(value: Option<String>) -> Option<String> {
+    value.and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
 }
 
 impl CodexLogStorage {
@@ -59,11 +86,29 @@ impl CodexLogStorage {
                 status TEXT NOT NULL,
                 error_message TEXT,
                 request_duration_ms INTEGER,
+                request_path TEXT,
+                upstream_path TEXT,
+                upstream_status_code INTEGER,
+                upstream_request_id TEXT,
+                upstream_cf_ray TEXT,
                 date_key INTEGER NOT NULL
             )",
             [],
         )
         .map_err(|e| format!("Failed to create table: {}", e))?;
+
+        ensure_column_exists(conn, "codex_requests", "request_path", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "upstream_path", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "upstream_status_code", "INTEGER")?;
+        ensure_column_exists(conn, "codex_requests", "upstream_request_id", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "upstream_cf_ray", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "gateway_profile_id", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "gateway_profile_name", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "member_code", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "role_title", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "display_label", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "api_key_suffix", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "color", "TEXT")?;
 
         // 创建索引
         conn.execute(
@@ -86,6 +131,16 @@ impl CodexLogStorage {
             [],
         )
         .map_err(|e| format!("Failed to create model index: {}", e))?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gateway_profile_id ON codex_requests(gateway_profile_id)",
+            [],
+        )
+        .map_err(|e| format!("Failed to create gateway profile index: {}", e))?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_member_code ON codex_requests(member_code)",
+            [],
+        )
+        .map_err(|e| format!("Failed to create member_code index: {}", e))?;
 
         Ok(())
     }
@@ -108,8 +163,11 @@ impl CodexLogStorage {
                 "INSERT OR REPLACE INTO codex_requests
                  (id, timestamp, account_id, account_email, model, format,
                   input_tokens, output_tokens, total_tokens, status,
-                  error_message, request_duration_ms, date_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  error_message, request_duration_ms, request_path, upstream_path,
+                  upstream_status_code, upstream_request_id, upstream_cf_ray, date_key,
+                  gateway_profile_id, gateway_profile_name, member_code, role_title,
+                  display_label, api_key_suffix, color)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
                 params![
                     log.id.clone(),
                     log.timestamp,
@@ -123,7 +181,19 @@ impl CodexLogStorage {
                     log.status.clone(),
                     log.error_message.clone(),
                     log.request_duration_ms,
+                    log.request_path.clone(),
+                    log.upstream_path.clone(),
+                    log.upstream_status_code.map(i64::from),
+                    log.upstream_request_id.clone(),
+                    log.upstream_cf_ray.clone(),
                     date_key,
+                    log.gateway_profile_id.clone(),
+                    log.gateway_profile_name.clone(),
+                    log.member_code.clone(),
+                    log.role_title.clone(),
+                    log.display_label.clone(),
+                    log.api_key_suffix.clone(),
+                    log.color.clone(),
                 ],
             )
             .map_err(|e| format!("Failed to insert log: {}", e))?;
@@ -151,7 +221,35 @@ impl CodexLogStorage {
     pub fn query_logs(&self, query: &LogQuery) -> Result<LogPage, String> {
         let conn = self.get_connection()?;
 
-        let mut sql = String::from("SELECT * FROM codex_requests WHERE 1=1");
+        let mut sql = String::from(
+            "SELECT
+                id,
+                timestamp,
+                account_id,
+                account_email,
+                model,
+                format,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                status,
+                error_message,
+                request_duration_ms,
+                request_path,
+                upstream_path,
+                upstream_status_code,
+                upstream_request_id,
+                upstream_cf_ray,
+                gateway_profile_id,
+                gateway_profile_name,
+                member_code,
+                role_title,
+                display_label,
+                api_key_suffix,
+                color
+             FROM codex_requests
+             WHERE 1=1",
+        );
 
         if let Some(start_ts) = query.start_ts {
             sql.push_str(&format!(" AND timestamp >= {}", start_ts));
@@ -188,9 +286,17 @@ impl CodexLogStorage {
                 ));
             }
         }
+        if let Some(member_code) = &query.member_code {
+            if !member_code.trim().is_empty() {
+                sql.push_str(&format!(
+                    " AND member_code = '{}'",
+                    member_code.trim().replace('\'', "''")
+                ));
+            }
+        }
 
         // 先获取总数
-        let count_sql = sql.replace("SELECT *", "SELECT COUNT(*)");
+        let count_sql = format!("SELECT COUNT(*) FROM ({sql}) AS filtered_logs");
         let total: i64 = conn
             .query_row(&count_sql, [], |row| row.get(0))
             .map_err(|e| format!("Failed to count logs: {}", e))?;
@@ -223,6 +329,20 @@ impl CodexLogStorage {
                     status: row.get(9)?,
                     error_message: row.get(10)?,
                     request_duration_ms: row.get(11)?,
+                    request_path: row.get(12)?,
+                    upstream_path: row.get(13)?,
+                    upstream_status_code: row
+                        .get::<_, Option<i64>>(14)?
+                        .and_then(|value| u16::try_from(value).ok()),
+                    upstream_request_id: row.get(15)?,
+                    upstream_cf_ray: row.get(16)?,
+                    gateway_profile_id: row.get(17)?,
+                    gateway_profile_name: row.get(18)?,
+                    member_code: row.get(19)?,
+                    role_title: row.get(20)?,
+                    display_label: row.get(21)?,
+                    api_key_suffix: row.get(22)?,
+                    color: row.get(23)?,
                 })
             })
             .map_err(|e| format!("Failed to execute query: {}", e))?;
@@ -239,21 +359,29 @@ impl CodexLogStorage {
         &self,
         start_ts: i64,
         end_ts: i64,
+        member_code: Option<&str>,
     ) -> Result<Vec<ModelTokenStats>, String> {
         let conn = self.get_connection()?;
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT model,
+        let mut sql = String::from(
+            "SELECT model,
                     COUNT(*) as requests,
                     SUM(input_tokens) as input_tokens,
                     SUM(output_tokens) as output_tokens,
                     SUM(total_tokens) as total_tokens
              FROM codex_requests
-             WHERE timestamp >= ?1 AND timestamp <= ?2
-             GROUP BY model
-             ORDER BY total_tokens DESC",
-            )
+             WHERE timestamp >= ?1 AND timestamp <= ?2",
+        );
+        if let Some(member_code) = normalize_member_code_filter(member_code) {
+            sql.push_str(&format!(
+                " AND member_code = '{}'",
+                escape_sql_text(&member_code)
+            ));
+        }
+        sql.push_str(" GROUP BY model ORDER BY total_tokens DESC");
+
+        let mut stmt = conn
+            .prepare(&sql)
             .map_err(|e| format!("Failed to prepare stats query: {}", e))?;
 
         let mut stats = Vec::new();
@@ -262,9 +390,9 @@ impl CodexLogStorage {
                 Ok(ModelTokenStats {
                     model: row.get(0)?,
                     requests: row.get(1)?,
-                    input_tokens: row.get(2)?,
-                    output_tokens: row.get(3)?,
-                    total_tokens: row.get(4)?,
+                    input_tokens: row.get::<_, Option<u64>>(2)?.unwrap_or(0),
+                    output_tokens: row.get::<_, Option<u64>>(3)?.unwrap_or(0),
+                    total_tokens: row.get::<_, Option<u64>>(4)?.unwrap_or(0),
                 })
             })
             .map_err(|e| format!("Failed to execute stats query: {}", e))?;
@@ -277,29 +405,36 @@ impl CodexLogStorage {
     }
 
     /// 获取周期统计
-    pub fn get_period_stats(&self, now_ts: i64) -> Result<PeriodTokenStats, String> {
+    pub fn get_period_stats(
+        &self,
+        now_ts: i64,
+        member_code: Option<&str>,
+    ) -> Result<PeriodTokenStats, String> {
         let conn = self.get_connection()?;
 
         let calculate_stats = |period_start: i64| -> Result<(u64, u64), String> {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT COUNT(*) as requests, SUM(total_tokens) as tokens
+            let mut sql = String::from(
+                "SELECT COUNT(*) as requests, COALESCE(SUM(total_tokens), 0) as tokens
                  FROM codex_requests
                  WHERE timestamp >= ?1 AND timestamp <= ?2",
-                )
+            );
+            if let Some(member_code) = normalize_member_code_filter(member_code) {
+                sql.push_str(&format!(
+                    " AND member_code = '{}'",
+                    escape_sql_text(&member_code)
+                ));
+            }
+
+            let mut stmt = conn
+                .prepare(&sql)
                 .map_err(|e| format!("Failed to prepare period query: {}", e))?;
 
-            let mut result = (0u64, 0u64);
-            let rows = stmt
-                .query_map([period_start, now_ts], |row| {
-                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
-                })
-                .map_err(|e| format!("Failed to execute period query: {}", e))?;
-
-            for row in rows {
-                result = row.map_err(|e| format!("Failed to read period result: {}", e))?;
-            }
-            Ok(result)
+            stmt.query_row([period_start, now_ts], |row| {
+                let requests: i64 = row.get(0)?;
+                let tokens: i64 = row.get(1)?;
+                Ok((requests.max(0) as u64, tokens.max(0) as u64))
+            })
+            .map_err(|e| format!("Failed to read period result: {}", e))
         };
 
         let now = chrono::DateTime::from_timestamp(now_ts, 0)
@@ -337,16 +472,29 @@ impl CodexLogStorage {
     }
 
     /// 获取每日统计数据（过去30天）
-    pub fn get_daily_stats(&self, days: u32) -> Result<DailyStatsResponse, String> {
+    pub fn get_daily_stats(
+        &self,
+        days: u32,
+        member_code: Option<&str>,
+    ) -> Result<DailyStatsResponse, String> {
         let conn = self.get_connection()?;
+        if days == 0 {
+            return Ok(DailyStatsResponse {
+                stats: vec![],
+                series: vec![],
+            });
+        }
 
-        let mut stats = Vec::new();
         let now = chrono::Utc::now();
-
-        for i in 0..days {
-            let date = (now - chrono::Duration::days(i as i64)).date_naive();
+        let mut date_points: Vec<(i64, String, i64, i64)> = Vec::with_capacity(days as usize);
+        for offset in (0..days).rev() {
+            let date = (now - chrono::Duration::days(offset as i64)).date_naive();
+            let date_key = date
+                .format("%Y%m%d")
+                .to_string()
+                .parse::<i64>()
+                .unwrap_or(0);
             let date_str = date.format("%Y-%m-%d").to_string();
-
             let day_start = date
                 .and_hms_opt(0, 0, 0)
                 .map(|d| d.and_utc().timestamp())
@@ -355,37 +503,189 @@ impl CodexLogStorage {
                 .and_hms_opt(23, 59, 59)
                 .map(|d| d.and_utc().timestamp())
                 .unwrap_or(0);
+            date_points.push((date_key, date_str, day_start, day_end));
+        }
 
+        let range_start = date_points
+            .first()
+            .map(|(_, _, start, _)| *start)
+            .unwrap_or(0);
+        let range_end = date_points.last().map(|(_, _, _, end)| *end).unwrap_or(0);
+        let member_filter = normalize_member_code_filter(member_code);
+
+        let mut totals_by_day: HashMap<i64, (u64, u64)> = HashMap::new();
+        if let Some(member_code) = member_filter.as_deref() {
             let mut stmt = conn
                 .prepare(
-                    "SELECT COUNT(*) as requests, SUM(total_tokens) as tokens
-                 FROM codex_requests
-                 WHERE timestamp >= ?1 AND timestamp <= ?2",
+                    "SELECT date_key, COUNT(*) as requests, COALESCE(SUM(total_tokens), 0) as tokens
+                     FROM codex_requests
+                     WHERE timestamp >= ?1 AND timestamp <= ?2 AND member_code = ?3
+                     GROUP BY date_key
+                     ORDER BY date_key ASC",
                 )
                 .map_err(|e| format!("Failed to prepare daily stats query: {}", e))?;
 
-            let mut result = (0u64, 0u64);
             let rows = stmt
-                .query_map([day_start, day_end], |row| {
-                    let requests: i64 = row.get(0)?;
-                    let tokens: Option<i64> = row.get(1)?;
-                    Ok((requests as u64, tokens.unwrap_or(0) as u64))
+                .query_map(params![range_start, range_end, member_code], |row| {
+                    let date_key: i64 = row.get(0)?;
+                    let requests: i64 = row.get(1)?;
+                    let tokens: i64 = row.get(2)?;
+                    Ok((date_key, requests.max(0) as u64, tokens.max(0) as u64))
                 })
-                .map_err(|e| format!("Failed to execute daily stats query: {}", e))?;
+                .map_err(|e| format!("Failed to read daily stats result: {}", e))?;
 
             for row in rows {
-                result = row.map_err(|e| format!("Failed to read daily stats result: {}", e))?;
+                let (date_key, requests, tokens) =
+                    row.map_err(|e| format!("Failed to parse daily stats row: {}", e))?;
+                totals_by_day.insert(date_key, (requests, tokens));
             }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT date_key, COUNT(*) as requests, COALESCE(SUM(total_tokens), 0) as tokens
+                     FROM codex_requests
+                     WHERE timestamp >= ?1 AND timestamp <= ?2
+                     GROUP BY date_key
+                     ORDER BY date_key ASC",
+                )
+                .map_err(|e| format!("Failed to prepare daily stats query: {}", e))?;
 
-            stats.push(DailyStats {
-                date: date_str,
-                requests: result.0,
-                tokens: result.1,
+            let rows = stmt
+                .query_map(params![range_start, range_end], |row| {
+                    let date_key: i64 = row.get(0)?;
+                    let requests: i64 = row.get(1)?;
+                    let tokens: i64 = row.get(2)?;
+                    Ok((date_key, requests.max(0) as u64, tokens.max(0) as u64))
+                })
+                .map_err(|e| format!("Failed to read daily stats result: {}", e))?;
+
+            for row in rows {
+                let (date_key, requests, tokens) =
+                    row.map_err(|e| format!("Failed to parse daily stats row: {}", e))?;
+                totals_by_day.insert(date_key, (requests, tokens));
+            }
+        }
+
+        let stats = date_points
+            .iter()
+            .map(|(date_key, date, _, _)| {
+                let (requests, tokens) = totals_by_day.get(date_key).copied().unwrap_or((0, 0));
+                DailyStats {
+                    date: date.clone(),
+                    requests,
+                    tokens,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        if member_filter.is_some() {
+            return Ok(DailyStatsResponse {
+                stats,
+                series: vec![],
             });
         }
 
-        stats.reverse();
-        Ok(DailyStatsResponse { stats })
+        #[derive(Default)]
+        struct MemberSeriesAccumulator {
+            display_label: Option<String>,
+            color: Option<String>,
+            totals_by_day: HashMap<i64, (u64, u64)>,
+        }
+
+        let mut grouped_series: HashMap<String, MemberSeriesAccumulator> = HashMap::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT member_code,
+                        date_key,
+                        MAX(CASE
+                                WHEN display_label IS NOT NULL AND TRIM(display_label) <> ''
+                                THEN display_label
+                            END) as display_label,
+                        MAX(CASE
+                                WHEN color IS NOT NULL AND TRIM(color) <> ''
+                                THEN color
+                            END) as color,
+                        COUNT(*) as requests,
+                        COALESCE(SUM(total_tokens), 0) as tokens
+                 FROM codex_requests
+                 WHERE timestamp >= ?1 AND timestamp <= ?2
+                   AND member_code IS NOT NULL
+                   AND TRIM(member_code) <> ''
+                 GROUP BY member_code, date_key
+                 ORDER BY date_key DESC, member_code ASC",
+            )
+            .map_err(|e| format!("Failed to prepare member daily stats query: {}", e))?;
+
+        let rows = stmt
+            .query_map(params![range_start, range_end], |row| {
+                let member_code: String = row.get(0)?;
+                let date_key: i64 = row.get(1)?;
+                let display_label: Option<String> = row.get(2)?;
+                let color: Option<String> = row.get(3)?;
+                let requests: i64 = row.get(4)?;
+                let tokens: i64 = row.get(5)?;
+                Ok((
+                    member_code,
+                    date_key,
+                    normalize_optional_db_text(display_label),
+                    normalize_optional_db_text(color),
+                    requests.max(0) as u64,
+                    tokens.max(0) as u64,
+                ))
+            })
+            .map_err(|e| format!("Failed to query member daily stats: {}", e))?;
+
+        for row in rows {
+            let (member_code, date_key, display_label, color, requests, tokens) =
+                row.map_err(|e| format!("Failed to parse member daily stats row: {}", e))?;
+            let entry = grouped_series.entry(member_code).or_default();
+            if entry.display_label.is_none() && display_label.is_some() {
+                entry.display_label = display_label;
+            }
+            if entry.color.is_none() && color.is_some() {
+                entry.color = color;
+            }
+            entry.totals_by_day.insert(date_key, (requests, tokens));
+        }
+
+        let mut series = grouped_series
+            .into_iter()
+            .map(|(member_code, data)| {
+                let stats = date_points
+                    .iter()
+                    .map(|(date_key, date, _, _)| {
+                        let (requests, tokens) =
+                            data.totals_by_day.get(date_key).copied().unwrap_or((0, 0));
+                        DailyStats {
+                            date: date.clone(),
+                            requests,
+                            tokens,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+
+                MemberDailyStatsSeries {
+                    member_code,
+                    display_label: data.display_label,
+                    color: data.color,
+                    stats,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        series.sort_by(|left, right| {
+            let left_tokens: u64 = left.stats.iter().map(|item| item.tokens).sum();
+            let right_tokens: u64 = right.stats.iter().map(|item| item.tokens).sum();
+            let left_requests: u64 = left.stats.iter().map(|item| item.requests).sum();
+            let right_requests: u64 = right.stats.iter().map(|item| item.requests).sum();
+
+            right_tokens
+                .cmp(&left_tokens)
+                .then_with(|| right_requests.cmp(&left_requests))
+                .then_with(|| left.member_code.cmp(&right.member_code))
+        });
+
+        Ok(DailyStatsResponse { stats, series })
     }
 
     /// 清空所有日志
@@ -421,17 +721,24 @@ impl CodexLogStorage {
     }
 
     /// 获取全时间累计统计
-    pub fn get_all_time_stats(&self) -> Result<(u64, u64), String> {
+    pub fn get_all_time_stats(&self, member_code: Option<&str>) -> Result<(u64, u64), String> {
         let conn = self.get_connection()?;
-        conn.query_row(
-            "SELECT COUNT(*) as requests, SUM(total_tokens) as tokens FROM codex_requests",
-            [],
-            |row| {
-                let requests: i64 = row.get(0)?;
-                let tokens: i64 = row.get(1)?;
-                Ok((requests.max(0) as u64, tokens.max(0) as u64))
-            },
-        )
+
+        let mut sql = String::from(
+            "SELECT COUNT(*) as requests, COALESCE(SUM(total_tokens), 0) as tokens FROM codex_requests",
+        );
+        if let Some(member_code) = normalize_member_code_filter(member_code) {
+            sql.push_str(&format!(
+                " WHERE member_code = '{}'",
+                escape_sql_text(&member_code)
+            ));
+        }
+
+        conn.query_row(&sql, [], |row| {
+            let requests: i64 = row.get(0)?;
+            let tokens: i64 = row.get(1)?;
+            Ok((requests.max(0) as u64, tokens.max(0) as u64))
+        })
         .map_err(|e| format!("Failed to get all time stats: {}", e))
     }
 }
@@ -441,4 +748,37 @@ fn calculate_date_key(timestamp: i64) -> i64 {
     let dt = chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or_else(chrono::Utc::now);
     let date = dt.format("%Y%m%d").to_string();
     date.parse().unwrap_or(0)
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+    column_type: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({})", table_name))
+        .map_err(|e| format!("Failed to inspect {} schema: {}", table_name, e))?;
+
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read {} columns: {}", table_name, e))?;
+
+    for column in columns {
+        let column = column.map_err(|e| format!("Failed to parse column: {}", e))?;
+        if column == column_name {
+            return Ok(());
+        }
+    }
+
+    conn.execute(
+        &format!(
+            "ALTER TABLE {} ADD COLUMN {} {}",
+            table_name, column_name, column_type
+        ),
+        [],
+    )
+    .map_err(|e| format!("Failed to add column {}.{}: {}", table_name, column_name, e))?;
+
+    Ok(())
 }

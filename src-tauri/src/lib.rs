@@ -15,13 +15,14 @@ pub mod features {
 pub mod core {
     pub mod api_server;
     pub mod app_commands;
+    pub mod gateway_access;
     pub mod http_client;
     pub mod path_manager;
     pub mod proxy_config;
     pub mod proxy_helper;
+    pub mod spotlight;
     pub mod subscription_monitor;
     pub mod telegram;
-    pub mod spotlight;
     pub mod tray;
 }
 
@@ -43,10 +44,13 @@ pub use platforms::{antigravity, augment, claude, cursor, openai, windsurf};
 use crate::core::tray::TrayState;
 use crate::data::bookmark::BookmarkDualStorage;
 use crate::data::subscription::SubscriptionDualStorage;
-use crate::features::mail::{gptmail, gptmail_storage::GptMailStorage, hme, hme_storage::HmeStorage, outlook, outlook_storage::OutlookStorage};
+use crate::features::mail::{
+    gptmail, gptmail_storage::GptMailStorage, hme, hme_storage::HmeStorage, outlook,
+    outlook_storage::OutlookStorage,
+};
 use crate::platforms::augment::models::AugmentOAuthState;
 use crate::platforms::openai::codex::logger::RequestLogger;
-use crate::platforms::openai::codex::pool::CodexServerConfig;
+use crate::platforms::openai::codex::pool::{CodexRelayHealthSnapshot, CodexServerConfig};
 use crate::platforms::openai::codex::storage::CodexLogStorage;
 use crate::platforms::openai::codex::{CodexExecutor, CodexPool, CodexServer};
 use crate::platforms::openai::models::OpenAIOAuthSession;
@@ -101,6 +105,10 @@ pub struct AppState {
     pub codex_unsupported_params:
         Arc<crate::platforms::openai::codex::server::UnsupportedParamCache>,
     pub codex_server_config: Arc<Mutex<Option<CodexServerConfig>>>,
+    pub gateway_access_profiles:
+        Arc<Mutex<Option<crate::core::gateway_access::GatewayAccessProfiles>>>,
+    pub codex_relay_health_snapshot: Arc<Mutex<CodexRelayHealthSnapshot>>,
+    pub codex_relay_health_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub codex_log_storage: Arc<Mutex<Option<Arc<CodexLogStorage>>>>,
     pub proxy_config: Arc<Mutex<Option<crate::core::proxy_config::ProxyConfig>>>,
     /// Outlook OAuth: CSRF state + PKCE code_verifier (see RFC 7636)
@@ -176,6 +184,11 @@ pub fn run() {
                     crate::platforms::openai::codex::server::UnsupportedParamCache::load(&app_data_dir),
                 ),
                 codex_server_config: Arc::new(Mutex::new(None)),
+                gateway_access_profiles: Arc::new(Mutex::new(None)),
+                codex_relay_health_snapshot: Arc::new(Mutex::new(
+                    CodexRelayHealthSnapshot::default(),
+                )),
+                codex_relay_health_task: Arc::new(tokio::sync::Mutex::new(None)),
                 codex_log_storage: Arc::new(Mutex::new(None)),
                 proxy_config: Arc::new(Mutex::new(None)),
                 outlook_oauth_pending: Mutex::new(None),
@@ -416,37 +429,7 @@ pub fn run() {
 
                 // 启动 API 服务器
                 match api_server::start_api_server(
-                    Arc::new(AppState {
-                        augment_oauth_state: Mutex::new(None),
-                        openai_oauth_sessions: state.openai_oauth_sessions.clone(),
-                        api_server: Mutex::new(None),
-                        outlook_manager: Mutex::new(OutlookManager::new()),
-                        outlook_storage: state.outlook_storage.clone(),
-                        hme_cookie: state.hme_cookie.clone(),
-                        current_dsid: state.current_dsid.clone(),
-                        hme_storage: state.hme_storage.clone(),
-                        gptmail_storage: state.gptmail_storage.clone(),
-                        storage_manager: state.storage_manager.clone(),
-                        antigravity_storage_manager: state.antigravity_storage_manager.clone(),
-                        windsurf_storage_manager: state.windsurf_storage_manager.clone(),
-                        cursor_storage_manager: state.cursor_storage_manager.clone(),
-                        openai_storage_manager: state.openai_storage_manager.clone(),
-                        claude_storage_manager: state.claude_storage_manager.clone(),
-                        subscription_storage_manager: state.subscription_storage_manager.clone(),
-                        bookmark_storage_manager: state.bookmark_storage_manager.clone(),
-                        database_manager: state.database_manager.clone(),
-                        app_session_cache: state.app_session_cache.clone(),
-                        app_handle: app_handle_for_api.clone(),
-                        codex_pool: state.codex_pool.clone(),
-                        codex_executor: state.codex_executor.clone(),
-                        codex_logger: state.codex_logger.clone(),
-                        codex_server: state.codex_server.clone(),
-                        codex_unsupported_params: state.codex_unsupported_params.clone(),
-                        codex_server_config: state.codex_server_config.clone(),
-                        codex_log_storage: state.codex_log_storage.clone(),
-                        proxy_config: state.proxy_config.clone(),
-                        outlook_oauth_pending: Mutex::new(None),
-                    }),
+                    api_server::clone_runtime_app_state(state.inner()),
                     8766,
                 ).await {
                     Ok(server) => {
@@ -860,6 +843,15 @@ pub fn run() {
             crate::platforms::openai::codex::commands::set_codex_selected_account,
             crate::platforms::openai::codex::commands::get_codex_access_config,
             crate::platforms::openai::codex::commands::set_codex_access_config,
+            crate::platforms::openai::codex::commands::list_codex_gateway_profiles,
+            crate::platforms::openai::codex::commands::create_codex_gateway_profile,
+            crate::platforms::openai::codex::commands::update_codex_gateway_profile,
+            crate::platforms::openai::codex::commands::delete_codex_gateway_profile,
+            crate::platforms::openai::codex::commands::regenerate_codex_gateway_profile_api_key,
+            crate::platforms::openai::codex::commands::import_codex_team_template,
+            crate::platforms::openai::codex::commands::get_codex_relay_health_status,
+            crate::platforms::openai::codex::commands::refresh_codex_relay_health_status,
+            crate::platforms::openai::codex::commands::repair_codex_relay_health,
             crate::platforms::openai::codex::commands::get_codex_runtime_settings,
             crate::platforms::openai::codex::commands::set_codex_runtime_settings,
             // Codex 日志存储命令

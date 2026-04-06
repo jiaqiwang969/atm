@@ -11,7 +11,7 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 use warp::http::HeaderMap;
 
 use super::pool::CodexPool;
-use crate::http_client::create_proxy_client;
+use crate::http_client::create_codex_streaming_proxy_client;
 use crate::platforms::openai::codex::models::{CodexError, CodexPoolAccount};
 use crate::proxy_helper::ProxyClient;
 
@@ -34,6 +34,8 @@ pub struct ForwardMeta {
     pub account_email: String,
     pub format: String,
     pub model: String,
+    pub request_path: String,
+    pub upstream_path: String,
     pub started_at: Instant,
 }
 
@@ -46,7 +48,7 @@ pub struct CodexExecutor {
 
 impl CodexExecutor {
     pub fn new(pool: Arc<CodexPool>) -> Result<Self, String> {
-        let client = create_proxy_client()?;
+        let client = create_codex_streaming_proxy_client()?;
 
         Ok(Self {
             pool,
@@ -91,6 +93,8 @@ impl CodexExecutor {
                 account_email: account.email.clone(),
                 format: request.format.clone(),
                 model: request.model.clone(),
+                request_path: request.path.clone(),
+                upstream_path: mapped_path.clone(),
                 started_at: Instant::now(),
             };
 
@@ -143,7 +147,7 @@ impl CodexExecutor {
     }
 }
 
-fn map_upstream_path(path: &str) -> Result<String, CodexError> {
+pub(crate) fn map_upstream_path(path: &str) -> Result<String, CodexError> {
     if path == "/v1" {
         return Ok("/backend-api/codex".to_string());
     }

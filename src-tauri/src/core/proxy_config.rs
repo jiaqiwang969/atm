@@ -84,34 +84,24 @@ impl ProxyConfig {
 
     /// 创建配置了代理的 reqwest 客户端
     pub fn create_client(&self) -> Result<reqwest::Client, String> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .connect_timeout(Duration::from_secs(15));
+        self.create_client_with_timeout(Some(Duration::from_secs(60)))
+    }
 
-        if self.enabled {
-            match self.proxy_type {
-                ProxyType::CustomUrl => {
-                    // CustomUrl (如 Supabase Edge Functions) 不是传统代理
-                    // 显式禁用所有代理,确保直接连接到 Edge Function
-                    // 这样可以避免系统代理干扰
-                    builder = builder.no_proxy();
-                }
-                _ => {
-                    // 构建传统代理 URL
-                    if let Some(proxy_url) = self.build_proxy_url() {
-                        let proxy = reqwest::Proxy::all(&proxy_url)
-                            .map_err(|e| format!("Failed to create proxy: {}", e))?;
-                        builder = builder.proxy(proxy);
-                    }
-                    // 如果是 System 类型,build_proxy_url() 返回 None
-                    // 不配置代理,让 reqwest 使用默认行为 (尝试系统代理)
-                }
-            }
+    /// 为长连接/SSE 创建仅保留 connect timeout 的客户端
+    pub fn create_client_without_timeout(&self) -> Result<reqwest::Client, String> {
+        self.create_client_with_timeout(None)
+    }
+
+    fn create_client_with_timeout(
+        &self,
+        request_timeout: Option<Duration>,
+    ) -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(15));
+        if let Some(timeout) = request_timeout {
+            builder = builder.timeout(timeout);
         }
-        // 如果 enabled = false,也不调用 no_proxy()
-        // 让 reqwest 使用默认行为 (尝试系统代理)
 
-        builder
+        self.apply_proxy_settings(builder)?
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))
     }
@@ -121,12 +111,21 @@ impl ProxyConfig {
         &self,
         jar: std::sync::Arc<reqwest::cookie::Jar>,
     ) -> Result<reqwest::Client, String> {
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .cookie_provider(jar)
             .redirect(reqwest::redirect::Policy::limited(10));
 
+        self.apply_proxy_settings(builder)?
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))
+    }
+
+    fn apply_proxy_settings(
+        &self,
+        mut builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, String> {
         if self.enabled {
             match self.proxy_type {
                 ProxyType::CustomUrl => {
@@ -150,9 +149,7 @@ impl ProxyConfig {
         // 如果 enabled = false,也不调用 no_proxy()
         // 让 reqwest 使用默认行为 (尝试系统代理)
 
-        builder
-            .build()
-            .map_err(|e| format!("Failed to build HTTP client: {}", e))
+        Ok(builder)
     }
 }
 
