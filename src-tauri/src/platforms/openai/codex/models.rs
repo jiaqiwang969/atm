@@ -295,6 +295,16 @@ pub struct RequestLog {
     #[serde(default)]
     pub upstream_cf_ray: Option<String>,
     #[serde(default)]
+    pub websocket_stage: Option<String>,
+    #[serde(default)]
+    pub websocket_proxy_type: Option<String>,
+    #[serde(default)]
+    pub websocket_proxy_endpoint: Option<String>,
+    #[serde(default)]
+    pub websocket_upstream_target: Option<String>,
+    #[serde(default)]
+    pub websocket_retryable: Option<bool>,
+    #[serde(default)]
     pub gateway_profile_id: Option<String>,
     #[serde(default)]
     pub gateway_profile_name: Option<String>,
@@ -308,6 +318,37 @@ pub struct RequestLog {
     pub api_key_suffix: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
+}
+
+/// 请求时间线事件
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestEvent {
+    pub id: String,
+    pub request_id: String,
+    pub timestamp_ms: i64,
+    pub sequence: i64,
+    pub stage: String,
+    pub source: String,
+    #[serde(default)]
+    pub event_type: Option<String>,
+    pub status: String,
+    pub message: String,
+    #[serde(default)]
+    pub upstream_status_code: Option<u16>,
+    #[serde(default)]
+    pub upstream_request_id: Option<String>,
+    #[serde(default)]
+    pub upstream_cf_ray: Option<String>,
+    #[serde(default)]
+    pub websocket_stage: Option<String>,
+    #[serde(default)]
+    pub websocket_proxy_type: Option<String>,
+    #[serde(default)]
+    pub websocket_proxy_endpoint: Option<String>,
+    #[serde(default)]
+    pub websocket_upstream_target: Option<String>,
+    #[serde(default)]
+    pub websocket_retryable: Option<bool>,
 }
 
 /// Token 统计数据

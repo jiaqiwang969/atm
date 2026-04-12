@@ -856,6 +856,7 @@ pub fn run() {
             crate::platforms::openai::codex::commands::set_codex_runtime_settings,
             // Codex 日志存储命令
             crate::platforms::openai::codex::commands::query_codex_logs_from_storage,
+            crate::platforms::openai::codex::commands::get_codex_request_events,
             crate::platforms::openai::codex::commands::get_codex_model_stats_from_storage,
             crate::platforms::openai::codex::commands::get_codex_period_stats_from_storage,
             crate::platforms::openai::codex::commands::get_codex_daily_stats_from_storage,

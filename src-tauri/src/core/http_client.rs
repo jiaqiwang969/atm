@@ -42,6 +42,13 @@ pub fn is_using_custom_url_proxy() -> bool {
     matches!(get_proxy_type(), Some(ProxyType::CustomUrl))
 }
 
+/// 获取当前启用中的代理配置。
+///
+/// 仅当配置文件存在且 enabled=true 时返回 Some。
+pub fn active_proxy_config() -> Option<ProxyConfig> {
+    get_proxy_config()
+}
+
 #[allow(dead_code)]
 pub fn get_custom_proxy_url() -> Option<String> {
     match get_proxy_type() {

@@ -17,9 +17,12 @@ use warp::path::FullPath;
 use warp::{Filter, Rejection, Reply};
 
 use super::{
-    executor::{CodexExecutor, ForwardMeta, ForwardRequest, map_upstream_path},
+    executor::{
+        CodexExecutor, CodexWebSocketEvent, CodexWebSocketSession, ForwardMeta, ForwardRequest,
+        WebSocketForwardRequest, map_upstream_path,
+    },
     logger::RequestLogger,
-    models::{CodexError, RequestLog},
+    models::{CodexError, RequestEvent, RequestLog},
     pool::CodexPool,
     storage::CodexLogStorage,
 };
@@ -37,6 +40,9 @@ const BUILTIN_UNSUPPORTED_PARAMS: &[&str] = &[
     "prompt_cache_retention",
     "safety_identifier",
 ];
+const OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE: &str =
+    "Received a new websocket request before the previous request completed";
+const WEBSOCKET_TRANSPORT_ERROR_PREFIX: &str = "Upstream websocket transport failed: ";
 
 /// 缓存 ChatGPT Codex 后端不支持的请求参数。
 /// 内存中用 HashSet 做快速查询，同时持久化到 JSON 文件，重启后自动恢复。
@@ -184,6 +190,13 @@ pub fn codex_routes_from_state(
             Result::<_, Rejection>::Ok(warp::reply::json(&pool.status().await))
         });
 
+    let responses_websocket = warp::path::full()
+        .and(optional_raw_query())
+        .and(warp::header::headers_cloned())
+        .and(warp::ws())
+        .and(state_filter.clone())
+        .and_then(handle_responses_websocket);
+
     // 统一透传入口：仅处理 /v1/* 与 /backend-api/codex/*
     let passthrough = warp::any()
         .and(warp::path::full())
@@ -195,7 +208,11 @@ pub fn codex_routes_from_state(
         .and(state_filter)
         .and_then(handle_passthrough);
 
-    health.or(models).or(pool_status).or(passthrough)
+    health
+        .or(models)
+        .or(pool_status)
+        .or(responses_websocket)
+        .or(passthrough)
 }
 
 fn optional_raw_query() -> impl Filter<Extract = (Option<String>,), Error = Infallible> + Clone {
@@ -483,6 +500,1149 @@ async fn handle_passthrough(
             .map_err(|e| warp::reject::custom(CodexRejection::InternalError(e.to_string())))?;
         return Ok(Box::new(response) as Box<dyn Reply>);
     }
+}
+
+async fn handle_responses_websocket(
+    full_path: FullPath,
+    query: Option<String>,
+    headers: HeaderMap,
+    ws: warp::ws::Ws,
+    state: Arc<AppState>,
+) -> Result<Box<dyn Reply>, Rejection> {
+    let path = full_path.as_str().to_string();
+    println!("[Codex Server] Incoming websocket upgrade: {}", path);
+
+    if !is_supported_websocket_proxy_path(&path) {
+        return Err(warp::reject::not_found());
+    }
+
+    ensure_codex_enabled(&state)?;
+    let gateway_profile = validate_api_key(&state, &headers)?;
+    let (pool, executor, logger, storage) = get_runtime_or_reject(&state)?;
+    let request_format = infer_request_format(&path).to_string();
+    let fallback_upstream_path = map_upstream_path(&path).ok();
+    let failure_log_metadata = build_upstream_log_metadata(
+        Some(path.as_str()),
+        fallback_upstream_path.as_deref(),
+        Some(StatusCode::SWITCHING_PROTOCOLS),
+        None,
+    );
+
+    let connect_request = WebSocketForwardRequest {
+        path: path.clone(),
+        query,
+        headers: headers.clone(),
+    };
+
+    let (session, handshake_headers) = match executor.connect_websocket(connect_request).await {
+        Ok(result) => result,
+        Err(err) => {
+            let is_no_account = matches!(err, CodexError::NoAvailableAccount);
+            let err_text = err.to_string();
+
+            add_failed_log(
+                logger,
+                storage,
+                "unknown",
+                &request_format,
+                err_text.clone(),
+                Some(&failure_log_metadata),
+                gateway_profile.as_ref(),
+            )
+            .await;
+
+            let rejection = if is_no_account {
+                CodexRejection::NoAvailableAccount
+            } else {
+                CodexRejection::ExecutionError(err_text)
+            };
+            return Err(warp::reject::custom(rejection));
+        }
+    };
+
+    let upstream_log_metadata = build_upstream_log_metadata(
+        Some(path.as_str()),
+        Some(session.upstream_path()),
+        Some(StatusCode::SWITCHING_PROTOCOLS),
+        Some(&handshake_headers),
+    );
+
+    let mut response = ws
+        .on_upgrade(move |socket| async move {
+            relay_responses_websocket(
+                socket,
+                session,
+                pool,
+                logger,
+                storage,
+                request_format,
+                upstream_log_metadata,
+                gateway_profile,
+            )
+            .await;
+        })
+        .into_response();
+
+    for (name, value) in handshake_headers.iter() {
+        response.headers_mut().insert(name, value.clone());
+    }
+
+    Ok(Box::new(response) as Box<dyn Reply>)
+}
+
+#[derive(Default)]
+struct WebSocketRequestTracker {
+    pending: Option<TrackedWebSocketRequest>,
+    last_model: Option<String>,
+}
+
+struct TrackedWebSocketRequest {
+    meta: ForwardMeta,
+    next_event_sequence: i64,
+}
+
+struct TrackedWebSocketOutcome {
+    meta: ForwardMeta,
+    model: String,
+    status: &'static str,
+    usage: UsageStats,
+    error_message: Option<String>,
+    upstream_log_metadata: UpstreamLogMetadata,
+}
+
+struct DownstreamWebSocketRequestMetadata {
+    request_type: String,
+    explicit_model: Option<String>,
+}
+
+impl DownstreamWebSocketRequestMetadata {
+    fn is_responses_request(&self) -> bool {
+        matches!(
+            self.request_type.as_str(),
+            "response.create" | "response.append"
+        )
+    }
+
+    fn resolved_model(&self, last_model: Option<&str>) -> String {
+        resolve_websocket_request_model(self.explicit_model.as_deref(), last_model)
+    }
+}
+
+#[derive(Default)]
+struct ResponsesWebSocketRequestNormalizer {
+    last_request: Option<Value>,
+    last_response_output: Vec<Value>,
+}
+
+impl ResponsesWebSocketRequestNormalizer {
+    fn normalize_request(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let root = serde_json::from_slice::<Value>(payload)
+            .map_err(|_| "Invalid downstream websocket JSON payload".to_string())?;
+
+        let request_type = root
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+
+        let normalized = match request_type {
+            "response.create" => {
+                if let Some(last_request) = self.last_request.as_ref() {
+                    normalize_subsequent_websocket_request(
+                        root,
+                        last_request,
+                        &self.last_response_output,
+                    )?
+                } else {
+                    normalize_initial_websocket_request(root)?
+                }
+            }
+            "response.append" => {
+                let Some(last_request) = self.last_request.as_ref() else {
+                    return Err("Websocket request received before response.create".to_string());
+                };
+                normalize_subsequent_websocket_request(
+                    root,
+                    last_request,
+                    &self.last_response_output,
+                )?
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported websocket request type: {}",
+                    if other.is_empty() { "<missing>" } else { other }
+                ));
+            }
+        };
+
+        let body = serde_json::to_vec(&normalized)
+            .map_err(|err| format!("Failed to serialize websocket request: {}", err))?;
+        self.last_request = Some(normalized);
+        Ok(body)
+    }
+
+    fn record_response_payload(&mut self, payload: &[u8]) {
+        if let Some(output) = extract_completed_websocket_output(payload) {
+            self.last_response_output = output;
+        }
+    }
+}
+
+impl WebSocketRequestTracker {
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn start_request(
+        &mut self,
+        session: &CodexWebSocketSession,
+        request_format: &str,
+        request_model: String,
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> Option<TrackedWebSocketOutcome> {
+        if request_model != "unknown" {
+            self.last_model = Some(request_model.clone());
+        }
+
+        let previous = self.pending.replace(TrackedWebSocketRequest {
+            meta: ForwardMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                account_id: session.account_id().to_string(),
+                account_email: session.account_email().to_string(),
+                format: request_format.to_string(),
+                model: request_model,
+                request_path: session.request_path().to_string(),
+                upstream_path: session.upstream_path().to_string(),
+                started_at: std::time::Instant::now(),
+            },
+            next_event_sequence: 0,
+        });
+
+        previous.map(|request| TrackedWebSocketOutcome {
+            model: request.meta.model.clone(),
+            meta: request.meta,
+            status: "error",
+            usage: UsageStats::default(),
+            error_message: Some(OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE.to_string()),
+            upstream_log_metadata: upstream_log_metadata.clone(),
+        })
+    }
+
+    fn overlap_outcome(
+        &self,
+        session: &CodexWebSocketSession,
+        request_format: &str,
+        request_model: String,
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> TrackedWebSocketOutcome {
+        TrackedWebSocketOutcome {
+            meta: ForwardMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                account_id: session.account_id().to_string(),
+                account_email: session.account_email().to_string(),
+                format: request_format.to_string(),
+                model: request_model.clone(),
+                request_path: session.request_path().to_string(),
+                upstream_path: session.upstream_path().to_string(),
+                started_at: std::time::Instant::now(),
+            },
+            model: request_model,
+            status: "error",
+            usage: UsageStats::default(),
+            error_message: Some(OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE.to_string()),
+            upstream_log_metadata: upstream_log_metadata.clone(),
+        }
+    }
+
+    fn record_pending_event(
+        &mut self,
+        stage: &str,
+        source: &str,
+        status: &str,
+        event_type: Option<String>,
+        message: String,
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> Option<RequestEvent> {
+        let request = self.pending.as_mut()?;
+        let sequence = request.next_event_sequence;
+        request.next_event_sequence += 1;
+
+        Some(build_request_event(
+            &request.meta,
+            sequence,
+            stage,
+            source,
+            status,
+            event_type,
+            message,
+            Some(upstream_log_metadata),
+        ))
+    }
+
+    fn finish_with_payload(
+        &mut self,
+        payload: &[u8],
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> Option<TrackedWebSocketOutcome> {
+        let value = serde_json::from_slice::<Value>(payload).ok()?;
+        let event_type = value.get("type").and_then(Value::as_str);
+        if !is_terminal_websocket_event(event_type) {
+            return None;
+        }
+
+        let request = self.pending.take()?;
+        let payload_bytes = Bytes::copy_from_slice(payload);
+        let error_message = extract_sse_error_message(&value);
+        let status = if matches!(event_type, Some("response.completed")) && error_message.is_none()
+        {
+            "success"
+        } else {
+            "error"
+        };
+
+        let model = if request.meta.model == "unknown" {
+            extract_model_from_json_bytes(&payload_bytes).unwrap_or(request.meta.model.clone())
+        } else {
+            request.meta.model.clone()
+        };
+
+        Some(TrackedWebSocketOutcome {
+            meta: request.meta,
+            model,
+            status,
+            usage: extract_usage_from_json_bytes(&payload_bytes),
+            error_message,
+            upstream_log_metadata: upstream_log_metadata.clone(),
+        })
+    }
+
+    fn on_upstream_disconnect(
+        &mut self,
+        message: String,
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> Option<TrackedWebSocketOutcome> {
+        self.take_pending_outcome("error", message, upstream_log_metadata)
+    }
+
+    fn cancel_pending(
+        &mut self,
+        message: String,
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> Option<TrackedWebSocketOutcome> {
+        self.take_pending_outcome("cancelled", message, upstream_log_metadata)
+    }
+
+    fn take_pending_outcome(
+        &mut self,
+        status: &'static str,
+        message: String,
+        upstream_log_metadata: &UpstreamLogMetadata,
+    ) -> Option<TrackedWebSocketOutcome> {
+        let request = self.pending.take()?;
+        Some(TrackedWebSocketOutcome {
+            model: request.meta.model.clone(),
+            meta: request.meta,
+            status,
+            usage: UsageStats::default(),
+            error_message: Some(message),
+            upstream_log_metadata: upstream_log_metadata.clone(),
+        })
+    }
+}
+
+async fn relay_responses_websocket(
+    downstream: warp::ws::WebSocket,
+    mut session: CodexWebSocketSession,
+    pool: Arc<CodexPool>,
+    logger: Arc<RwLock<RequestLogger>>,
+    storage: Option<Arc<CodexLogStorage>>,
+    request_format: String,
+    upstream_log_metadata: UpstreamLogMetadata,
+    gateway_profile: Option<GatewayAccessProfile>,
+) {
+    let (mut downstream_tx, mut downstream_rx) = downstream.split();
+    let mut tracker = WebSocketRequestTracker::default();
+    let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
+
+    loop {
+        if session.has_active_connection() {
+            tokio::select! {
+                downstream_message = downstream_rx.next() => {
+                    let should_continue = handle_downstream_websocket_message(
+                        downstream_message,
+                        &mut downstream_tx,
+                        &mut session,
+                        &mut tracker,
+                        &mut normalizer,
+                        pool.clone(),
+                        logger.clone(),
+                        storage.clone(),
+                        &request_format,
+                        &upstream_log_metadata,
+                        gateway_profile.as_ref(),
+                    ).await;
+
+                    if !should_continue {
+                        break;
+                    }
+                }
+                upstream_event = session.next_event() => {
+                    let should_continue = handle_upstream_websocket_event(
+                        upstream_event,
+                        &mut downstream_tx,
+                        &mut session,
+                        &mut tracker,
+                        &mut normalizer,
+                        pool.clone(),
+                        logger.clone(),
+                        storage.clone(),
+                        &upstream_log_metadata,
+                        gateway_profile.as_ref(),
+                    ).await;
+
+                    if !should_continue {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let should_continue = handle_downstream_websocket_message(
+                downstream_rx.next().await,
+                &mut downstream_tx,
+                &mut session,
+                &mut tracker,
+                &mut normalizer,
+                pool.clone(),
+                logger.clone(),
+                storage.clone(),
+                &request_format,
+                &upstream_log_metadata,
+                gateway_profile.as_ref(),
+            )
+            .await;
+
+            if !should_continue {
+                break;
+            }
+        }
+    }
+
+    session.close().await;
+}
+
+async fn handle_downstream_websocket_message(
+    downstream_message: Option<Result<warp::ws::Message, warp::Error>>,
+    downstream_tx: &mut futures::stream::SplitSink<warp::ws::WebSocket, warp::ws::Message>,
+    session: &mut CodexWebSocketSession,
+    tracker: &mut WebSocketRequestTracker,
+    normalizer: &mut ResponsesWebSocketRequestNormalizer,
+    pool: Arc<CodexPool>,
+    logger: Arc<RwLock<RequestLogger>>,
+    storage: Option<Arc<CodexLogStorage>>,
+    request_format: &str,
+    upstream_log_metadata: &UpstreamLogMetadata,
+    gateway_profile: Option<&GatewayAccessProfile>,
+) -> bool {
+    let message = match downstream_message {
+        Some(Ok(message)) => message,
+        Some(Err(err)) => {
+            let error_message = format!("Downstream websocket read failed: {}", err);
+            record_request_event(
+                storage.clone(),
+                tracker.record_pending_event(
+                    "downstream_disconnect",
+                    "downstream",
+                    "error",
+                    Some("downstream.read_error".to_string()),
+                    error_message.clone(),
+                    upstream_log_metadata,
+                ),
+            )
+            .await;
+            if let Some(outcome) = tracker.cancel_pending(error_message, upstream_log_metadata) {
+                record_websocket_outcome(pool, logger, storage, outcome, gateway_profile).await;
+            }
+            return false;
+        }
+        None => {
+            let error_message = "Downstream websocket disconnected".to_string();
+            record_request_event(
+                storage.clone(),
+                tracker.record_pending_event(
+                    "downstream_disconnect",
+                    "downstream",
+                    "cancelled",
+                    Some("downstream.closed".to_string()),
+                    error_message.clone(),
+                    upstream_log_metadata,
+                ),
+            )
+            .await;
+            if let Some(outcome) = tracker.cancel_pending(error_message, upstream_log_metadata) {
+                record_websocket_outcome(pool, logger, storage, outcome, gateway_profile).await;
+            }
+            return false;
+        }
+    };
+
+    if message.is_ping() {
+        return downstream_tx
+            .send(warp::ws::Message::pong(message.as_bytes().to_vec()))
+            .await
+            .is_ok();
+    }
+
+    if message.is_pong() {
+        return true;
+    }
+
+    if message.is_close() {
+        let error_message = "Downstream websocket closed before request completed".to_string();
+        record_request_event(
+            storage.clone(),
+            tracker.record_pending_event(
+                "downstream_disconnect",
+                "downstream",
+                "cancelled",
+                Some("downstream.close_frame".to_string()),
+                error_message.clone(),
+                upstream_log_metadata,
+            ),
+        )
+        .await;
+        if let Some(outcome) = tracker.cancel_pending(error_message, upstream_log_metadata) {
+            record_websocket_outcome(pool, logger, storage, outcome, gateway_profile).await;
+        }
+        return false;
+    }
+
+    if message.is_text() || message.is_binary() {
+        let request_metadata = match inspect_downstream_websocket_request(message.as_bytes()) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                let error_payload = build_websocket_error_event(&err);
+                return downstream_tx
+                    .send(warp::ws::Message::text(error_payload))
+                    .await
+                    .is_ok();
+            }
+        };
+        let request_model = request_metadata.resolved_model(tracker.last_model.as_deref());
+
+        let normalized_payload = match normalize_downstream_websocket_request(
+            tracker,
+            normalizer,
+            &request_metadata,
+            message.as_bytes(),
+        ) {
+            Ok(payload) => payload,
+            Err(err) => {
+                if err == OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE {
+                    let outcome = tracker.overlap_outcome(
+                        session,
+                        request_format,
+                        request_model.clone(),
+                        upstream_log_metadata,
+                    );
+                    record_request_event(
+                        storage.clone(),
+                        Some(build_request_event(
+                            &outcome.meta,
+                            0,
+                            "request_rejected",
+                            "downstream",
+                            "error",
+                            Some("request.rejected.overlap".to_string()),
+                            OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE.to_string(),
+                            Some(upstream_log_metadata),
+                        )),
+                    )
+                    .await;
+                    record_websocket_outcome(
+                        pool.clone(),
+                        logger.clone(),
+                        storage.clone(),
+                        outcome,
+                        gateway_profile,
+                    )
+                    .await;
+                }
+
+                let error_payload = build_websocket_error_event(&err);
+                return downstream_tx
+                    .send(warp::ws::Message::text(error_payload))
+                    .await
+                    .is_ok();
+            }
+        };
+
+        if let Some(outcome) = tracker.start_request(
+            session,
+            request_format,
+            request_model.clone(),
+            upstream_log_metadata,
+        ) {
+            record_websocket_outcome(
+                pool.clone(),
+                logger.clone(),
+                storage.clone(),
+                outcome,
+                gateway_profile,
+            )
+            .await;
+        }
+        record_request_event(
+            storage.clone(),
+            tracker.record_pending_event(
+                "request_received",
+                "downstream",
+                "info",
+                Some(request_metadata.request_type.clone()),
+                "Downstream websocket request accepted".to_string(),
+                upstream_log_metadata,
+            ),
+        )
+        .await;
+        record_request_event(
+            storage.clone(),
+            tracker.record_pending_event(
+                "request_normalized",
+                "normalizer",
+                "success",
+                Some(request_metadata.request_type.clone()),
+                "Downstream websocket request normalized".to_string(),
+                upstream_log_metadata,
+            ),
+        )
+        .await;
+
+        let request_type = request_metadata.request_type.clone();
+        let send_result = if message.is_text() {
+            match String::from_utf8(normalized_payload.clone()) {
+                Ok(text) => session.send_text(text).await,
+                Err(_) => Err("Normalized websocket text payload is not valid UTF-8".to_string()),
+            }
+        } else {
+            session.send_binary(normalized_payload).await
+        };
+
+        match send_result {
+            Ok(send_outcome) => {
+                if send_outcome.reconnected {
+                    record_request_event(
+                        storage.clone(),
+                        tracker.record_pending_event(
+                            "upstream_reconnect",
+                            "upstream",
+                            "success",
+                            Some(request_type.clone()),
+                            format!(
+                                "Re-established upstream websocket connection before forwarding {}",
+                                request_type
+                            ),
+                            upstream_log_metadata,
+                        ),
+                    )
+                    .await;
+                }
+
+                record_request_event(
+                    storage.clone(),
+                    tracker.record_pending_event(
+                        "upstream_send",
+                        "upstream",
+                        "success",
+                        Some(request_type),
+                        "Forwarded websocket request to upstream".to_string(),
+                        upstream_log_metadata,
+                    ),
+                )
+                .await;
+            }
+            Err(err) => {
+                record_request_event(
+                    storage.clone(),
+                    tracker.record_pending_event(
+                        "upstream_send",
+                        "upstream",
+                        "error",
+                        Some("upstream.send_failed".to_string()),
+                        format!("Failed to forward websocket request to upstream: {}", err),
+                        upstream_log_metadata,
+                    ),
+                )
+                .await;
+                if let Some(outcome) =
+                    tracker.on_upstream_disconnect(err.clone(), upstream_log_metadata)
+                {
+                    record_websocket_outcome(
+                        pool.clone(),
+                        logger.clone(),
+                        storage.clone(),
+                        outcome,
+                        gateway_profile,
+                    )
+                    .await;
+                }
+
+                let error_payload = build_websocket_error_event(&err);
+                return downstream_tx
+                    .send(warp::ws::Message::text(error_payload))
+                    .await
+                    .is_ok();
+            }
+        }
+    }
+
+    true
+}
+
+async fn handle_upstream_websocket_event(
+    upstream_event: Option<CodexWebSocketEvent>,
+    downstream_tx: &mut futures::stream::SplitSink<warp::ws::WebSocket, warp::ws::Message>,
+    session: &mut CodexWebSocketSession,
+    tracker: &mut WebSocketRequestTracker,
+    normalizer: &mut ResponsesWebSocketRequestNormalizer,
+    pool: Arc<CodexPool>,
+    logger: Arc<RwLock<RequestLogger>>,
+    storage: Option<Arc<CodexLogStorage>>,
+    upstream_log_metadata: &UpstreamLogMetadata,
+    gateway_profile: Option<&GatewayAccessProfile>,
+) -> bool {
+    let Some(upstream_event) = upstream_event else {
+        return true;
+    };
+
+    match upstream_event {
+        CodexWebSocketEvent::Text(payload) => {
+            normalizer.record_response_payload(payload.as_bytes());
+            record_request_event(
+                storage.clone(),
+                inspect_terminal_websocket_payload(payload.as_bytes()).and_then(
+                    |(event_type, status, message)| {
+                        tracker.record_pending_event(
+                            "upstream_terminal",
+                            "upstream",
+                            status,
+                            Some(event_type),
+                            message,
+                            upstream_log_metadata,
+                        )
+                    },
+                ),
+            )
+            .await;
+            if let Some(outcome) =
+                tracker.finish_with_payload(payload.as_bytes(), upstream_log_metadata)
+            {
+                record_websocket_outcome(
+                    pool.clone(),
+                    logger.clone(),
+                    storage.clone(),
+                    outcome,
+                    gateway_profile,
+                )
+                .await;
+            }
+
+            downstream_tx
+                .send(warp::ws::Message::text(payload))
+                .await
+                .is_ok()
+        }
+        CodexWebSocketEvent::Binary(payload) => {
+            normalizer.record_response_payload(&payload);
+            record_request_event(
+                storage.clone(),
+                inspect_terminal_websocket_payload(&payload).and_then(
+                    |(event_type, status, message)| {
+                        tracker.record_pending_event(
+                            "upstream_terminal",
+                            "upstream",
+                            status,
+                            Some(event_type),
+                            message,
+                            upstream_log_metadata,
+                        )
+                    },
+                ),
+            )
+            .await;
+            if let Some(outcome) = tracker.finish_with_payload(&payload, upstream_log_metadata) {
+                record_websocket_outcome(
+                    pool.clone(),
+                    logger.clone(),
+                    storage.clone(),
+                    outcome,
+                    gateway_profile,
+                )
+                .await;
+            }
+
+            downstream_tx
+                .send(warp::ws::Message::binary(payload))
+                .await
+                .is_ok()
+        }
+        CodexWebSocketEvent::Closed(reason) => {
+            if let Some(message) = reason.or_else(|| Some("Upstream websocket closed".to_string()))
+            {
+                record_request_event(
+                    storage.clone(),
+                    tracker.record_pending_event(
+                        "upstream_disconnect",
+                        "upstream",
+                        "error",
+                        Some("upstream.closed".to_string()),
+                        message.clone(),
+                        upstream_log_metadata,
+                    ),
+                )
+                .await;
+                if let Some(outcome) =
+                    tracker.on_upstream_disconnect(message.clone(), upstream_log_metadata)
+                {
+                    record_websocket_outcome(
+                        pool.clone(),
+                        logger.clone(),
+                        storage.clone(),
+                        outcome,
+                        gateway_profile,
+                    )
+                    .await;
+
+                    let error_payload = build_websocket_error_event(&message);
+                    if downstream_tx
+                        .send(warp::ws::Message::text(error_payload))
+                        .await
+                        .is_err()
+                    {
+                        session.close().await;
+                        return false;
+                    }
+                }
+            }
+
+            true
+        }
+        CodexWebSocketEvent::Error(message) => {
+            record_request_event(
+                storage.clone(),
+                tracker.record_pending_event(
+                    "upstream_disconnect",
+                    "upstream",
+                    "error",
+                    Some("upstream.error".to_string()),
+                    message.clone(),
+                    upstream_log_metadata,
+                ),
+            )
+            .await;
+            if let Some(outcome) =
+                tracker.on_upstream_disconnect(message.clone(), upstream_log_metadata)
+            {
+                record_websocket_outcome(
+                    pool.clone(),
+                    logger.clone(),
+                    storage.clone(),
+                    outcome,
+                    gateway_profile,
+                )
+                .await;
+
+                let error_payload = build_websocket_error_event(&message);
+                if downstream_tx
+                    .send(warp::ws::Message::text(error_payload))
+                    .await
+                    .is_err()
+                {
+                    session.close().await;
+                    return false;
+                }
+            }
+
+            true
+        }
+    }
+}
+
+async fn record_websocket_outcome(
+    pool: Arc<CodexPool>,
+    logger: Arc<RwLock<RequestLogger>>,
+    storage: Option<Arc<CodexLogStorage>>,
+    outcome: TrackedWebSocketOutcome,
+    gateway_profile: Option<&GatewayAccessProfile>,
+) {
+    if outcome.status == "success" && outcome.usage.total_tokens > 0 {
+        pool.record_usage(&outcome.meta.account_id, outcome.usage.total_tokens)
+            .await;
+    }
+
+    let log = build_request_log(
+        &outcome.meta,
+        outcome.model,
+        outcome.status,
+        outcome.usage,
+        outcome.error_message,
+        Some(&outcome.upstream_log_metadata),
+        gateway_profile,
+    );
+    record_log(logger, storage, log).await;
+}
+
+fn is_terminal_websocket_event(event_type: Option<&str>) -> bool {
+    matches!(event_type, Some("response.completed" | "error"))
+        || event_type.is_some_and(|kind| kind.ends_with(".failed"))
+}
+
+fn inspect_terminal_websocket_payload(payload: &[u8]) -> Option<(String, &'static str, String)> {
+    let value = serde_json::from_slice::<Value>(payload).ok()?;
+    let event_type = value.get("type").and_then(Value::as_str)?.trim();
+    if event_type.is_empty() || !is_terminal_websocket_event(Some(event_type)) {
+        return None;
+    }
+
+    let error_message = extract_sse_error_message(&value);
+    let status = if event_type == "response.completed" && error_message.is_none() {
+        "success"
+    } else {
+        "error"
+    };
+
+    let message = error_message.unwrap_or_else(|| match status {
+        "success" => "Upstream websocket request completed".to_string(),
+        _ => format!("Upstream websocket returned terminal event: {}", event_type),
+    });
+
+    Some((event_type.to_string(), status, message))
+}
+
+fn build_websocket_error_event(message: &str) -> String {
+    json!({
+        "type": "error",
+        "error": {
+            "message": message,
+        }
+    })
+    .to_string()
+}
+
+fn inspect_downstream_websocket_request(
+    payload: &[u8],
+) -> Result<DownstreamWebSocketRequestMetadata, String> {
+    let root = serde_json::from_slice::<Value>(payload)
+        .map_err(|_| "Invalid downstream websocket JSON payload".to_string())?;
+
+    Ok(DownstreamWebSocketRequestMetadata {
+        request_type: root
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
+        explicit_model: extract_explicit_model_from_json_value(&root),
+    })
+}
+
+fn normalize_downstream_websocket_request(
+    tracker: &WebSocketRequestTracker,
+    normalizer: &mut ResponsesWebSocketRequestNormalizer,
+    request_metadata: &DownstreamWebSocketRequestMetadata,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if tracker.has_pending() && request_metadata.is_responses_request() {
+        return Err(OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE.to_string());
+    }
+
+    normalizer.normalize_request(payload)
+}
+
+fn normalize_initial_websocket_request(root: Value) -> Result<Value, String> {
+    let mut root = normalize_websocket_request_envelope(root)?;
+    let Some(obj) = root.as_object_mut() else {
+        return Err("Websocket request payload must be a JSON object".to_string());
+    };
+
+    ensure_websocket_request_input_array(obj, true)?;
+
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if model.is_empty() {
+        return Err("Missing model in response.create request".to_string());
+    }
+
+    Ok(root)
+}
+
+fn normalize_subsequent_websocket_request(
+    root: Value,
+    last_request: &Value,
+    last_response_output: &[Value],
+) -> Result<Value, String> {
+    let mut root = normalize_websocket_request_envelope(root)?;
+    let Some(obj) = root.as_object_mut() else {
+        return Err("Websocket request payload must be a JSON object".to_string());
+    };
+
+    ensure_websocket_request_input_array(obj, false)?;
+
+    if should_replace_websocket_transcript(obj) {
+        inherit_request_defaults(obj, last_request);
+        return Ok(root);
+    }
+
+    let has_previous_response_id = obj
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+
+    inherit_request_defaults(obj, last_request);
+
+    if has_previous_response_id {
+        return Ok(root);
+    }
+
+    let Some(next_input) = obj.get("input").and_then(Value::as_array) else {
+        return Err("Websocket request requires array field: input".to_string());
+    };
+
+    let mut merged_input = last_request
+        .get("input")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    merged_input.extend(last_response_output.iter().cloned());
+    merged_input.extend(next_input.iter().cloned());
+    dedupe_function_calls_by_call_id(&mut merged_input);
+    obj.insert("input".to_string(), Value::Array(merged_input));
+    obj.remove("previous_response_id");
+
+    Ok(root)
+}
+
+fn normalize_websocket_request_envelope(mut root: Value) -> Result<Value, String> {
+    let Some(obj) = root.as_object_mut() else {
+        return Err("Websocket request payload must be a JSON object".to_string());
+    };
+
+    obj.remove("type");
+    obj.insert("stream".to_string(), Value::Bool(true));
+    Ok(root)
+}
+
+fn ensure_websocket_request_input_array(
+    obj: &mut serde_json::Map<String, Value>,
+    allow_missing: bool,
+) -> Result<(), String> {
+    match obj.get("input") {
+        Some(Value::String(text)) => {
+            let text = text.clone();
+            obj.insert(
+                "input".to_string(),
+                json!([{
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}]
+                }]),
+            );
+            Ok(())
+        }
+        Some(Value::Array(_)) => Ok(()),
+        Some(_) => Err("Websocket request requires array field: input".to_string()),
+        None if allow_missing => {
+            obj.insert("input".to_string(), Value::Array(Vec::new()));
+            Ok(())
+        }
+        None => Err("Websocket request requires array field: input".to_string()),
+    }
+}
+
+fn inherit_request_defaults(obj: &mut serde_json::Map<String, Value>, last_request: &Value) {
+    if !obj.contains_key("model") {
+        if let Some(model) = last_request.get("model").cloned() {
+            obj.insert("model".to_string(), model);
+        }
+    }
+
+    if !obj.contains_key("instructions") {
+        if let Some(instructions) = last_request.get("instructions").cloned() {
+            obj.insert("instructions".to_string(), instructions);
+        }
+    }
+}
+
+fn should_replace_websocket_transcript(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        return false;
+    }
+
+    let Some(items) = obj.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+
+    items.iter().any(|item| {
+        let Some(item_obj) = item.as_object() else {
+            return false;
+        };
+
+        match item_obj.get("type").and_then(Value::as_str).map(str::trim) {
+            Some("function_call") | Some("custom_tool_call") => true,
+            Some("message") => {
+                item_obj.get("role").and_then(Value::as_str).map(str::trim) == Some("assistant")
+            }
+            _ => false,
+        }
+    })
+}
+
+fn dedupe_function_calls_by_call_id(items: &mut Vec<Value>) {
+    let mut seen_call_ids = HashSet::new();
+    items.retain(|item| {
+        let Some(item_obj) = item.as_object() else {
+            return true;
+        };
+        let item_type = item_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+
+        if !matches!(item_type, "function_call" | "custom_tool_call") {
+            return true;
+        }
+
+        let Some(call_id) = item_obj
+            .get("call_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return true;
+        };
+
+        seen_call_ids.insert(call_id.to_string())
+    });
+}
+
+fn extract_completed_websocket_output(payload: &[u8]) -> Option<Vec<Value>> {
+    let root = serde_json::from_slice::<Value>(payload).ok()?;
+    let event_type = root.get("type").and_then(Value::as_str).map(str::trim);
+    if !matches!(event_type, Some("response.completed" | "response.done")) {
+        return None;
+    }
+
+    root.get("response")
+        .and_then(|response| response.get("output"))
+        .and_then(Value::as_array)
+        .cloned()
 }
 
 /// 收集上游 SSE 流，提取 response.completed 事件中的完整响应对象，
@@ -1029,6 +2189,10 @@ fn is_supported_proxy_path(path: &str) -> bool {
         || path.starts_with("/backend-api/codex/")
 }
 
+fn is_supported_websocket_proxy_path(path: &str) -> bool {
+    matches!(path, "/v1/responses" | "/backend-api/codex/responses")
+}
+
 fn infer_request_format(path: &str) -> &'static str {
     if path.ends_with("/chat/completions") {
         "openai-chat"
@@ -1150,6 +2314,30 @@ fn remove_json_key(body: &Bytes, key: &str) -> Bytes {
     body.clone()
 }
 
+fn extract_explicit_model_from_json_value(root: &Value) -> Option<String> {
+    root.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "unknown")
+        .map(str::to_string)
+}
+
+fn resolve_websocket_request_model(
+    explicit_model: Option<&str>,
+    last_model: Option<&str>,
+) -> String {
+    explicit_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "unknown")
+        .or_else(|| {
+            last_model
+                .map(str::trim)
+                .filter(|model| !model.is_empty() && *model != "unknown")
+        })
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 fn extract_model_from_json_bytes(body: &Bytes) -> Option<String> {
     serde_json::from_slice::<Value>(body).ok().and_then(|v| {
         v.get("model")
@@ -1261,6 +2449,20 @@ struct UpstreamLogMetadata {
     upstream_status_code: Option<u16>,
     upstream_request_id: Option<String>,
     upstream_cf_ray: Option<String>,
+    websocket_stage: Option<String>,
+    websocket_proxy_type: Option<String>,
+    websocket_proxy_endpoint: Option<String>,
+    websocket_upstream_target: Option<String>,
+    websocket_retryable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WebSocketTransportLogMetadata {
+    websocket_stage: Option<String>,
+    websocket_proxy_type: Option<String>,
+    websocket_proxy_endpoint: Option<String>,
+    websocket_upstream_target: Option<String>,
+    websocket_retryable: Option<bool>,
 }
 
 fn trimmed_profile_value(value: Option<&str>) -> Option<String> {
@@ -1362,6 +2564,68 @@ fn build_upstream_log_metadata(
             extract_header_text(headers, &["x-request-id", "x-oai-request-id"])
         }),
         upstream_cf_ray: headers.and_then(|headers| extract_header_text(headers, &["cf-ray"])),
+        websocket_stage: None,
+        websocket_proxy_type: None,
+        websocket_proxy_endpoint: None,
+        websocket_upstream_target: None,
+        websocket_retryable: None,
+    }
+}
+
+fn parse_transport_error_field<'a>(remaining: &'a str, field: &str) -> Option<(&'a str, &'a str)> {
+    let prefix = format!("{field}=");
+    let rest = remaining.strip_prefix(prefix.as_str())?;
+    let (value, rest) = rest.split_once(", ")?;
+    Some((value, rest))
+}
+
+fn parse_websocket_transport_log_metadata(message: &str) -> Option<WebSocketTransportLogMetadata> {
+    let remaining = message
+        .trim()
+        .strip_prefix(WEBSOCKET_TRANSPORT_ERROR_PREFIX)?;
+    let (stage, remaining) = parse_transport_error_field(remaining, "stage")?;
+    let (proxy_type, remaining) = parse_transport_error_field(remaining, "proxy_type")?;
+    let (proxy_endpoint, remaining) = parse_transport_error_field(remaining, "proxy_endpoint")?;
+    let (upstream_target, remaining) = parse_transport_error_field(remaining, "upstream_target")?;
+    let (retryable, remaining) = parse_transport_error_field(remaining, "retryable")?;
+    let _detail = remaining.strip_prefix("detail=")?;
+
+    Some(WebSocketTransportLogMetadata {
+        websocket_stage: trimmed_profile_value(Some(stage)),
+        websocket_proxy_type: trimmed_profile_value(Some(proxy_type)),
+        websocket_proxy_endpoint: trimmed_profile_value(Some(proxy_endpoint)),
+        websocket_upstream_target: trimmed_profile_value(Some(upstream_target)),
+        websocket_retryable: retryable.trim().parse::<bool>().ok(),
+    })
+}
+
+fn merge_websocket_transport_metadata(
+    upstream: UpstreamLogMetadata,
+    error_message: Option<&str>,
+) -> UpstreamLogMetadata {
+    let Some(websocket) = error_message.and_then(parse_websocket_transport_log_metadata) else {
+        return upstream;
+    };
+
+    UpstreamLogMetadata {
+        request_path: upstream.request_path,
+        upstream_path: upstream.upstream_path,
+        upstream_status_code: upstream.upstream_status_code,
+        upstream_request_id: upstream.upstream_request_id,
+        upstream_cf_ray: upstream.upstream_cf_ray,
+        websocket_stage: websocket.websocket_stage.or(upstream.websocket_stage),
+        websocket_proxy_type: websocket
+            .websocket_proxy_type
+            .or(upstream.websocket_proxy_type),
+        websocket_proxy_endpoint: websocket
+            .websocket_proxy_endpoint
+            .or(upstream.websocket_proxy_endpoint),
+        websocket_upstream_target: websocket
+            .websocket_upstream_target
+            .or(upstream.websocket_upstream_target),
+        websocket_retryable: websocket
+            .websocket_retryable
+            .or(upstream.websocket_retryable),
     }
 }
 
@@ -1375,10 +2639,13 @@ fn build_request_log(
     gateway_profile: Option<&GatewayAccessProfile>,
 ) -> RequestLog {
     let metadata = build_gateway_profile_log_metadata(gateway_profile);
-    let upstream = upstream_log_metadata.cloned().unwrap_or_default();
+    let upstream = merge_websocket_transport_metadata(
+        upstream_log_metadata.cloned().unwrap_or_default(),
+        error_message.as_deref(),
+    );
 
     RequestLog {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: meta.request_id.clone(),
         timestamp: chrono::Utc::now().timestamp(),
         account_id: meta.account_id.clone(),
         account_email: meta.account_email.clone(),
@@ -1395,6 +2662,11 @@ fn build_request_log(
         upstream_status_code: upstream.upstream_status_code,
         upstream_request_id: upstream.upstream_request_id,
         upstream_cf_ray: upstream.upstream_cf_ray,
+        websocket_stage: upstream.websocket_stage,
+        websocket_proxy_type: upstream.websocket_proxy_type,
+        websocket_proxy_endpoint: upstream.websocket_proxy_endpoint,
+        websocket_upstream_target: upstream.websocket_upstream_target,
+        websocket_retryable: upstream.websocket_retryable,
         gateway_profile_id: metadata.gateway_profile_id,
         gateway_profile_name: metadata.gateway_profile_name,
         member_code: metadata.member_code,
@@ -1403,6 +2675,50 @@ fn build_request_log(
         api_key_suffix: metadata.api_key_suffix,
         color: metadata.color,
     }
+}
+
+fn build_request_event(
+    meta: &ForwardMeta,
+    sequence: i64,
+    stage: &str,
+    source: &str,
+    status: &str,
+    event_type: Option<String>,
+    message: String,
+    upstream_log_metadata: Option<&UpstreamLogMetadata>,
+) -> RequestEvent {
+    let upstream = merge_websocket_transport_metadata(
+        upstream_log_metadata.cloned().unwrap_or_default(),
+        Some(message.as_str()),
+    );
+
+    RequestEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        request_id: meta.request_id.clone(),
+        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        sequence,
+        stage: stage.to_string(),
+        source: source.to_string(),
+        event_type,
+        status: status.to_string(),
+        message,
+        upstream_status_code: upstream.upstream_status_code,
+        upstream_request_id: upstream.upstream_request_id,
+        upstream_cf_ray: upstream.upstream_cf_ray,
+        websocket_stage: upstream.websocket_stage,
+        websocket_proxy_type: upstream.websocket_proxy_type,
+        websocket_proxy_endpoint: upstream.websocket_proxy_endpoint,
+        websocket_upstream_target: upstream.websocket_upstream_target,
+        websocket_retryable: upstream.websocket_retryable,
+    }
+}
+
+async fn record_request_event(storage: Option<Arc<CodexLogStorage>>, event: Option<RequestEvent>) {
+    let (Some(storage), Some(event)) = (storage, event) else {
+        return;
+    };
+
+    storage.add_request_event(event).await;
 }
 
 async fn record_log(
@@ -1452,7 +2768,10 @@ async fn add_failed_log(
     gateway_profile: Option<&GatewayAccessProfile>,
 ) {
     let metadata = build_gateway_profile_log_metadata(gateway_profile);
-    let upstream = upstream_log_metadata.cloned().unwrap_or_default();
+    let upstream = merge_websocket_transport_metadata(
+        upstream_log_metadata.cloned().unwrap_or_default(),
+        Some(error.as_str()),
+    );
     let log = RequestLog {
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now().timestamp(),
@@ -1471,6 +2790,11 @@ async fn add_failed_log(
         upstream_status_code: upstream.upstream_status_code,
         upstream_request_id: upstream.upstream_request_id,
         upstream_cf_ray: upstream.upstream_cf_ray,
+        websocket_stage: upstream.websocket_stage,
+        websocket_proxy_type: upstream.websocket_proxy_type,
+        websocket_proxy_endpoint: upstream.websocket_proxy_endpoint,
+        websocket_upstream_target: upstream.websocket_upstream_target,
+        websocket_retryable: upstream.websocket_retryable,
         gateway_profile_id: metadata.gateway_profile_id,
         gateway_profile_name: metadata.gateway_profile_name,
         member_code: metadata.member_code,
@@ -1656,6 +2980,212 @@ mod tests {
     use warp::http::HeaderValue;
 
     #[test]
+    fn websocket_initial_create_normalizes_into_streaming_response_body() {
+        let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
+
+        let normalized = normalizer
+            .normalize_request(br#"{"type":"response.create","model":"gpt-5","input":"hello"}"#)
+            .unwrap();
+        let root: Value = serde_json::from_slice(&normalized).unwrap();
+
+        assert_eq!(root.get("type"), None);
+        assert_eq!(root.get("stream").and_then(Value::as_bool), Some(true));
+        assert_eq!(root.get("model").and_then(Value::as_str), Some("gpt-5"));
+        assert_eq!(
+            root.pointer("/input/0/role").and_then(Value::as_str),
+            Some("user")
+        );
+        assert_eq!(
+            root.pointer("/input/0/content/0/text")
+                .and_then(Value::as_str),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn websocket_append_merges_previous_output_and_dedupes_function_calls() {
+        let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
+
+        normalizer
+            .normalize_request(
+                br#"{"type":"response.create","model":"gpt-5","instructions":"system","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+            )
+            .unwrap();
+
+        normalizer.record_response_payload(
+            br#"{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}"#,
+        );
+
+        let normalized = normalizer
+            .normalize_request(
+                br#"{"type":"response.append","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]}"#,
+            )
+            .unwrap();
+        let root: Value = serde_json::from_slice(&normalized).unwrap();
+        let input = root.get("input").and_then(Value::as_array).unwrap();
+
+        assert_eq!(root.get("type"), None);
+        assert_eq!(root.get("model").and_then(Value::as_str), Some("gpt-5"));
+        assert_eq!(
+            root.get("instructions").and_then(Value::as_str),
+            Some("system")
+        );
+        assert_eq!(input.len(), 4);
+        assert_eq!(
+            input
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            input
+                .last()
+                .and_then(|item| item.pointer("/content/0/text"))
+                .and_then(Value::as_str),
+            Some("continue")
+        );
+    }
+
+    #[test]
+    fn websocket_compact_transcript_replacement_skips_old_output_merge() {
+        let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
+
+        normalizer
+            .normalize_request(
+                br#"{"type":"response.create","model":"gpt-5","instructions":"system","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}]}"#,
+            )
+            .unwrap();
+
+        normalizer.record_response_payload(
+            br#"{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old assistant turn"}]}]}}"#,
+        );
+
+        let normalized = normalizer
+            .normalize_request(
+                br#"{"type":"response.create","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"summary"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"compact assistant"}]},{"type":"function_call","call_id":"call_replaced","name":"tool","arguments":"{}"}]}"#,
+            )
+            .unwrap();
+        let root: Value = serde_json::from_slice(&normalized).unwrap();
+        let input = root.get("input").and_then(Value::as_array).unwrap();
+
+        assert_eq!(root.get("model").and_then(Value::as_str), Some("gpt-5"));
+        assert_eq!(
+            root.get("instructions").and_then(Value::as_str),
+            Some("system")
+        );
+        assert_eq!(input.len(), 3);
+        assert_eq!(
+            input
+                .get(1)
+                .and_then(|item| item.pointer("/content/0/text"))
+                .and_then(Value::as_str),
+            Some("compact assistant")
+        );
+    }
+
+    #[test]
+    fn websocket_previous_response_id_keeps_incremental_input() {
+        let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
+
+        normalizer
+            .normalize_request(
+                br#"{"type":"response.create","model":"gpt-5","instructions":"system","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}]}"#,
+            )
+            .unwrap();
+
+        normalizer.record_response_payload(
+            br#"{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old assistant turn"}]}]}}"#,
+        );
+
+        let normalized = normalizer
+            .normalize_request(
+                br#"{"type":"response.create","previous_response_id":"resp_123","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"delta"}]}]}"#,
+            )
+            .unwrap();
+        let root: Value = serde_json::from_slice(&normalized).unwrap();
+        let input = root.get("input").and_then(Value::as_array).unwrap();
+
+        assert_eq!(
+            root.get("previous_response_id").and_then(Value::as_str),
+            Some("resp_123")
+        );
+        assert_eq!(input.len(), 1);
+        assert_eq!(
+            input
+                .first()
+                .and_then(|item| item.pointer("/content/0/text"))
+                .and_then(Value::as_str),
+            Some("delta")
+        );
+    }
+
+    #[test]
+    fn websocket_overlap_rejection_does_not_pollute_normalizer_state() {
+        let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
+
+        normalizer
+            .normalize_request(
+                br#"{"type":"response.create","model":"gpt-5","instructions":"system1","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}]}"#,
+            )
+            .unwrap();
+        normalizer.record_response_payload(
+            br#"{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old assistant turn"}]}]}}"#,
+        );
+
+        let tracker = WebSocketRequestTracker {
+            pending: Some(TrackedWebSocketRequest {
+                meta: ForwardMeta {
+                    request_id: "req_1".to_string(),
+                    account_id: "acct_1".to_string(),
+                    account_email: "user@example.com".to_string(),
+                    format: "responses-websocket".to_string(),
+                    model: "gpt-5".to_string(),
+                    request_path: "/v1/responses".to_string(),
+                    upstream_path: "/backend-api/codex/responses".to_string(),
+                    started_at: std::time::Instant::now(),
+                },
+                next_event_sequence: 0,
+            }),
+            last_model: Some("gpt-5".to_string()),
+        };
+
+        let overlap_payload = br#"{"type":"response.create","model":"gpt-4.1","instructions":"system2","input":"replacement"}"#;
+        let request_metadata = inspect_downstream_websocket_request(overlap_payload).unwrap();
+        let err = normalize_downstream_websocket_request(
+            &tracker,
+            &mut normalizer,
+            &request_metadata,
+            overlap_payload,
+        )
+        .unwrap_err();
+        assert_eq!(err, OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE);
+
+        let normalized = normalizer
+            .normalize_request(
+                br#"{"type":"response.append","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]}"#,
+            )
+            .unwrap();
+        let root: Value = serde_json::from_slice(&normalized).unwrap();
+
+        assert_eq!(root.get("model").and_then(Value::as_str), Some("gpt-5"));
+        assert_eq!(
+            root.get("instructions").and_then(Value::as_str),
+            Some("system1")
+        );
+    }
+
+    #[test]
+    fn websocket_overlap_model_resolution_falls_back_to_last_model() {
+        let request_metadata =
+            inspect_downstream_websocket_request(br#"{"type":"response.create","input":"hello"}"#)
+                .unwrap();
+
+        assert_eq!(request_metadata.explicit_model, None);
+        assert_eq!(request_metadata.resolved_model(Some("gpt-5")), "gpt-5");
+    }
+
+    #[test]
     fn sse_extractor_marks_completed_stream_as_success() {
         let mut extractor = SseMetricsExtractor::default();
         extractor.ingest_chunk(&Bytes::from_static(
@@ -1751,6 +3281,18 @@ mod tests {
     }
 
     #[test]
+    fn websocket_proxy_path_is_limited_to_streaming_responses_endpoints() {
+        assert!(is_supported_websocket_proxy_path("/v1/responses"));
+        assert!(is_supported_websocket_proxy_path(
+            "/backend-api/codex/responses"
+        ));
+        assert!(!is_supported_websocket_proxy_path("/v1/responses/compact"));
+        assert!(!is_supported_websocket_proxy_path(
+            "/backend-api/codex/responses/compact"
+        ));
+    }
+
+    #[test]
     fn upstream_log_metadata_extracts_status_and_identity_headers() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1780,5 +3322,88 @@ mod tests {
             metadata.upstream_cf_ray.as_deref(),
             Some("ray-upstream-456")
         );
+    }
+
+    #[test]
+    fn websocket_transport_log_metadata_parser_extracts_canonical_fields() {
+        let parsed = parse_websocket_transport_log_metadata(
+            "Upstream websocket transport failed: stage=transport_dial, proxy_type=http, proxy_endpoint=127.0.0.1:7890, upstream_target=chatgpt.com:443, retryable=true, detail=dial failed, retrying next account",
+        )
+        .unwrap();
+
+        assert_eq!(parsed.websocket_stage.as_deref(), Some("transport_dial"));
+        assert_eq!(parsed.websocket_proxy_type.as_deref(), Some("http"));
+        assert_eq!(
+            parsed.websocket_proxy_endpoint.as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        assert_eq!(
+            parsed.websocket_upstream_target.as_deref(),
+            Some("chatgpt.com:443")
+        );
+        assert_eq!(parsed.websocket_retryable, Some(true));
+    }
+
+    #[test]
+    fn websocket_transport_log_metadata_parser_ignores_non_canonical_errors() {
+        assert_eq!(
+            parse_websocket_transport_log_metadata("Upstream websocket error: connection reset"),
+            None
+        );
+        assert_eq!(
+            parse_websocket_transport_log_metadata(
+                "Upstream websocket transport failed: stage=transport_dial, detail=missing fields"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn build_request_log_promotes_websocket_transport_fields_from_error_message() {
+        let meta = ForwardMeta {
+            request_id: "req_1".to_string(),
+            account_id: "acct_1".to_string(),
+            account_email: "user@example.com".to_string(),
+            format: "responses-websocket".to_string(),
+            model: "gpt-5".to_string(),
+            request_path: "/v1/responses".to_string(),
+            upstream_path: "/backend-api/codex/responses".to_string(),
+            started_at: std::time::Instant::now(),
+        };
+        let upstream = build_upstream_log_metadata(
+            Some("/v1/responses"),
+            Some("/backend-api/codex/responses"),
+            Some(StatusCode::BAD_GATEWAY),
+            None,
+        );
+        let error_message = "Upstream websocket transport failed: stage=websocket_handshake, proxy_type=socks5, proxy_endpoint=127.0.0.1:1080, upstream_target=chatgpt.com:443, retryable=false, detail=handshake rejected".to_string();
+
+        let log = build_request_log(
+            &meta,
+            "gpt-5".to_string(),
+            "error",
+            UsageStats::default(),
+            Some(error_message),
+            Some(&upstream),
+            None,
+        );
+
+        assert_eq!(log.request_path.as_deref(), Some("/v1/responses"));
+        assert_eq!(
+            log.upstream_path.as_deref(),
+            Some("/backend-api/codex/responses")
+        );
+        assert_eq!(log.upstream_status_code, Some(502));
+        assert_eq!(log.websocket_stage.as_deref(), Some("websocket_handshake"));
+        assert_eq!(log.websocket_proxy_type.as_deref(), Some("socks5"));
+        assert_eq!(
+            log.websocket_proxy_endpoint.as_deref(),
+            Some("127.0.0.1:1080")
+        );
+        assert_eq!(
+            log.websocket_upstream_target.as_deref(),
+            Some("chatgpt.com:443")
+        );
+        assert_eq!(log.websocket_retryable, Some(false));
     }
 }

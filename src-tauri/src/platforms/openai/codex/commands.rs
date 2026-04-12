@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::logger::RequestLogger;
 use super::models::{
     DailyStatsResponse, LogPage, LogQuery, ModelTokenStats, PeriodTokenStats, PoolStrategy,
-    RequestLog, TokenStats,
+    RequestEvent, RequestLog, TokenStats,
 };
 use super::pool::{
     CodexRelayConfig, CodexRelayHealthSnapshot, CodexServerConfig, CodexServerStatus,
@@ -1383,6 +1383,19 @@ pub async fn query_codex_logs_from_storage(
             total: 0,
             items: vec![],
         })
+    }
+}
+
+#[tauri::command]
+pub async fn get_codex_request_events(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<Vec<RequestEvent>, String> {
+    let storage = state.codex_log_storage.lock().unwrap().clone();
+    if let Some(s) = storage {
+        s.get_request_events(&request_id).map_err(|e| e.to_string())
+    } else {
+        Ok(vec![])
     }
 }
 #[tauri::command]

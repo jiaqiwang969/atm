@@ -764,83 +764,212 @@
             </div>
           </div>
 
-          <div class="min-h-0 flex-1 overflow-y-auto rounded-lg">
-            <table class="table table-fixed">
-              <thead class="sticky top-0 z-10 bg-bg-base rounded-t-lg overflow-hidden">
-                <tr>
-                  <th class="w-[11%] first:rounded-tl-lg">{{ $t('platform.openai.codexDialog.time') }}</th>
-                  <th class="w-[13%]">{{ $t('platform.openai.codexDialog.account') }}</th>
-                  <th class="w-[13%]">{{ $t('platform.openai.codexDialog.member') }}</th>
-                  <th class="w-[13%]">{{ $t('platform.openai.codexDialog.model') }}</th>
-                  <th class="w-[11%]">{{ $t('platform.openai.codexDialog.format') }}</th>
-                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.inputTokens') }}</th>
-                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.outputTokens') }}</th>
-                  <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.totalTokens') }}</th>
-                  <th class="w-[5%]">{{ $t('platform.openai.codexDialog.status') }}</th>
-                  <th class="w-[6%] text-right">{{ $t('platform.openai.codexDialog.duration') }}</th>
-                  <th class="w-[9%] last:rounded-tr-lg">{{ $t('platform.openai.codexDialog.error') }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-if="logPage.items.length === 0">
-                  <td colspan="11" class="text-center text-text-muted">{{ $t('platform.openai.codexDialog.noLogs') }}</td>
-                </tr>
-                <tr v-for="log in logPage.items" :key="log.id">
-                  <td class="font-mono text-[11px]">{{ formatTs(log.timestamp) }}</td>
-                  <td class="text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.accountEmail">{{ log.accountEmail || '-' }}</span></td>
-                  <td class="text-[11px] truncate">
-                    <span class="inline-flex max-w-full items-center gap-1">
-                      <span
-                        v-if="buildLogMemberLabel(log) !== '-'"
-                        class="status-dot shrink-0"
-                        :style="{ color: log.color || '#94a3b8' }"
-                      ></span>
-                      <span class="inline-block -mb-1 truncate" v-tooltip="buildLogMemberTooltip(log) || buildLogMemberLabel(log)">
-                        {{ buildLogMemberLabel(log) }}
-                      </span>
-                    </span>
-                  </td>
-                  <td class="font-mono text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.model">{{ log.model }}</span></td>
-                  <td class="text-[11px]">
-                    <span class="inline-block -mb-1 truncate" v-tooltip="buildLogRouteTooltip(log)">
-                      {{ formatLogFormat(log.format) }}
-                    </span>
-                    <span class="mt-0.5 block truncate font-mono text-[10px] text-text-muted" v-tooltip="buildLogRouteTooltip(log)">
-                      {{ buildLogPrimaryPath(log) }}
-                    </span>
-                  </td>
-                  <td class="text-right text-[11px]">{{ formatTokens(log.inputTokens) }}</td>
-                  <td class="text-right text-[11px]">{{ formatTokens(log.outputTokens) }}</td>
-                  <td class="text-right text-[11px] font-semibold">{{ formatTokens(log.totalTokens) }}</td>
-                  <td class="text-center">
-                    <span class="inline-flex items-center gap-1" v-tooltip="buildLogStatusTooltip(log)">
-                      <span
-                        class="status-dot inline-block"
-                        :class="log.status === 'success' ? 'text-success' : 'text-danger'"
-                      ></span>
-                      <span v-if="log.upstreamStatusCode" class="font-mono text-[10px] text-text-muted">
-                        {{ log.upstreamStatusCode }}
-                      </span>
-                    </span>
-                  </td>
-                  <td class="text-right text-[11px]">{{ formatDuration(log.requestDurationMs) }}</td>
-                  <td class="text-[11px] text-danger truncate">
-                    <span class="inline-block -mb-1" v-tooltip="buildLogErrorTooltip(log)">{{ log.errorMessage || '-' }}</span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <div class="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1.65fr)_minmax(320px,1fr)]">
+            <div class="flex min-h-0 flex-col rounded-lg border border-border/60">
+              <div class="min-h-0 flex-1 overflow-y-auto rounded-t-lg">
+                <table class="table table-fixed">
+                  <thead class="sticky top-0 z-10 overflow-hidden rounded-t-lg bg-bg-base">
+                    <tr>
+                      <th class="w-[11%] first:rounded-tl-lg">{{ $t('platform.openai.codexDialog.time') }}</th>
+                      <th class="w-[13%]">{{ $t('platform.openai.codexDialog.account') }}</th>
+                      <th class="w-[13%]">{{ $t('platform.openai.codexDialog.member') }}</th>
+                      <th class="w-[13%]">{{ $t('platform.openai.codexDialog.model') }}</th>
+                      <th class="w-[11%]">{{ $t('platform.openai.codexDialog.format') }}</th>
+                      <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.inputTokens') }}</th>
+                      <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.outputTokens') }}</th>
+                      <th class="w-[7%] text-right">{{ $t('platform.openai.codexDialog.totalTokens') }}</th>
+                      <th class="w-[5%]">{{ $t('platform.openai.codexDialog.status') }}</th>
+                      <th class="w-[6%] text-right">{{ $t('platform.openai.codexDialog.duration') }}</th>
+                      <th class="w-[9%] last:rounded-tr-lg">{{ $t('platform.openai.codexDialog.error') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-if="logPage.items.length === 0">
+                      <td colspan="11" class="text-center text-text-muted">{{ $t('platform.openai.codexDialog.noLogs') }}</td>
+                    </tr>
+                    <tr
+                      v-for="log in logPage.items"
+                      :key="log.id"
+                      :class="[
+                        'cursor-pointer transition-colors hover:bg-muted/20',
+                        selectedLogId === log.id ? 'bg-primary/5' : ''
+                      ]"
+                      @click="selectLog(log.id)"
+                    >
+                      <td class="font-mono text-[11px]">{{ formatTs(log.timestamp) }}</td>
+                      <td class="text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.accountEmail">{{ log.accountEmail || '-' }}</span></td>
+                      <td class="text-[11px] truncate">
+                        <span class="inline-flex max-w-full items-center gap-1">
+                          <span
+                            v-if="buildLogMemberLabel(log) !== '-'"
+                            class="status-dot shrink-0"
+                            :style="{ color: log.color || '#94a3b8' }"
+                          ></span>
+                          <span class="inline-block -mb-1 truncate" v-tooltip="buildLogMemberTooltip(log) || buildLogMemberLabel(log)">
+                            {{ buildLogMemberLabel(log) }}
+                          </span>
+                        </span>
+                      </td>
+                      <td class="font-mono text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.model">{{ log.model }}</span></td>
+                      <td class="text-[11px]">
+                        <span class="inline-block -mb-1 truncate" v-tooltip="buildLogRouteTooltip(log)">
+                          {{ formatLogFormat(log.format) }}
+                        </span>
+                        <span class="mt-0.5 block truncate font-mono text-[10px] text-text-muted" v-tooltip="buildLogRouteTooltip(log)">
+                          {{ buildLogPrimaryPath(log) }}
+                        </span>
+                      </td>
+                      <td class="text-right text-[11px]">{{ formatTokens(log.inputTokens) }}</td>
+                      <td class="text-right text-[11px]">{{ formatTokens(log.outputTokens) }}</td>
+                      <td class="text-right text-[11px] font-semibold">{{ formatTokens(log.totalTokens) }}</td>
+                      <td class="text-center">
+                        <span class="inline-flex items-center gap-1" v-tooltip="buildLogStatusTooltip(log)">
+                          <span
+                            class="status-dot inline-block"
+                            :class="log.status === 'success' ? 'text-success' : 'text-danger'"
+                          ></span>
+                          <span v-if="log.upstreamStatusCode" class="font-mono text-[10px] text-text-muted">
+                            {{ log.upstreamStatusCode }}
+                          </span>
+                        </span>
+                      </td>
+                      <td class="text-right text-[11px]">{{ formatDuration(log.requestDurationMs) }}</td>
+                      <td class="text-[11px] text-danger truncate">
+                        <span class="inline-block -mb-1" v-tooltip="buildLogErrorTooltip(log)">{{ log.errorMessage || '-' }}</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
 
-          <div class="flex items-center justify-between">
-            <span class="text-[12px] text-text-muted">{{ $t('platform.openai.codexDialog.totalRecords', { total: logPage.total }) }}</span>
-            <div class="flex items-center gap-2">
-              <button class="btn btn--secondary btn--sm" :disabled="logOffset === 0" @click="prevLogPage">{{ $t('platform.openai.codexDialog.prevPage') }}</button>
-              <button
-                class="btn btn--secondary btn--sm"
-                :disabled="logOffset + logLimit >= logPage.total"
-                @click="nextLogPage"
-              >{{ $t('platform.openai.codexDialog.nextPage') }}</button>
+              <div class="flex items-center justify-between border-t border-border/60 px-3 py-2">
+                <span class="text-[12px] text-text-muted">{{ $t('platform.openai.codexDialog.totalRecords', { total: logPage.total }) }}</span>
+                <div class="flex items-center gap-2">
+                  <button class="btn btn--secondary btn--sm" :disabled="logOffset === 0" @click="prevLogPage">{{ $t('platform.openai.codexDialog.prevPage') }}</button>
+                  <button
+                    class="btn btn--secondary btn--sm"
+                    :disabled="logOffset + logLimit >= logPage.total"
+                    @click="nextLogPage"
+                  >{{ $t('platform.openai.codexDialog.nextPage') }}</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="min-h-0 overflow-y-auto rounded-lg border border-border/60 bg-muted/10 p-3">
+              <div v-if="!selectedLog" class="flex min-h-[220px] items-center justify-center rounded-lg border border-dashed border-border/70 bg-bg-base/70 px-4 text-center text-[12px] text-text-muted">
+                {{ $t('platform.openai.codexDialog.noRequestSelected') }}
+              </div>
+
+              <div v-else class="space-y-4">
+                <div>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h5 class="text-[13px] font-semibold">{{ $t('platform.openai.codexDialog.requestDetails') }}</h5>
+                    <span
+                      :class="[
+                        'badge badge--sm',
+                        selectedLog.status === 'success' ? 'badge--success-tech' : 'badge--danger-tech'
+                      ]"
+                    >
+                      {{ selectedLog.status || '-' }}
+                    </span>
+                  </div>
+
+                  <div class="mt-3 grid gap-2 sm:grid-cols-2">
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3 sm:col-span-2">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.requestId') }}</div>
+                      <div class="mt-1 break-all font-mono text-[12px]">{{ selectedLog.id }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.time') }}</div>
+                      <div class="mt-1 text-[12px]">{{ formatTs(selectedLog.timestamp) }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.duration') }}</div>
+                      <div class="mt-1 text-[12px]">{{ formatDuration(selectedLog.requestDurationMs) }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.account') }}</div>
+                      <div class="mt-1 break-all text-[12px]">{{ selectedLog.accountEmail || '-' }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.member') }}</div>
+                      <div class="mt-1 break-all text-[12px]">{{ buildLogMemberLabel(selectedLog) }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.model') }}</div>
+                      <div class="mt-1 break-all font-mono text-[12px]">{{ selectedLog.model || '-' }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.format') }}</div>
+                      <div class="mt-1 text-[12px]">{{ formatLogFormat(selectedLog.format) }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3 sm:col-span-2">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.requestPath') }}</div>
+                      <div class="mt-1 break-all font-mono text-[12px]">{{ selectedLog.requestPath || '-' }}</div>
+                      <div class="mt-2 text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.upstreamPath') }}</div>
+                      <div class="mt-1 break-all font-mono text-[12px]">{{ selectedLog.upstreamPath || '-' }}</div>
+                    </div>
+                    <div v-if="selectedLog.errorMessage" class="rounded-lg border border-danger/40 bg-danger/5 p-3 sm:col-span-2">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.error') }}</div>
+                      <div class="mt-1 whitespace-pre-wrap break-words text-[12px] text-danger">{{ selectedLog.errorMessage }}</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h5 class="text-[13px] font-semibold">{{ $t('platform.openai.codexDialog.requestTimeline') }}</h5>
+                    <span class="text-[11px] text-text-muted">
+                      {{ $t('platform.openai.codexDialog.timelineEventsCount', { count: requestEvents.length }) }}
+                    </span>
+                  </div>
+
+                  <div
+                    v-if="isLoadingRequestEvents"
+                    class="mt-3 rounded-lg border border-dashed border-border/70 bg-bg-base/70 px-4 py-6 text-center text-[12px] text-text-muted"
+                  >
+                    {{ $t('platform.openai.codexDialog.timelineLoading') }}
+                  </div>
+
+                  <div
+                    v-else-if="requestEvents.length === 0"
+                    class="mt-3 rounded-lg border border-dashed border-border/70 bg-bg-base/70 px-4 py-6 text-center text-[12px] text-text-muted"
+                  >
+                    {{ $t('platform.openai.codexDialog.noTimelineEvents') }}
+                  </div>
+
+                  <div v-else class="mt-3 space-y-2">
+                    <div
+                      v-for="event in requestEvents"
+                      :key="event.id"
+                      class="rounded-lg border border-border/60 bg-bg-base/70 p-3"
+                    >
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-mono text-[11px] text-text-muted">#{{ event.sequence }}</span>
+                        <span class="font-mono text-[11px] text-text-muted">{{ formatEventTs(event.timestampMs) }}</span>
+                        <span :class="['badge badge--sm', getRequestEventStatusBadgeClass(event.status)]">{{ event.status }}</span>
+                        <span class="badge badge--sm">{{ event.source || '-' }}</span>
+                        <span v-if="event.eventType" class="font-mono text-[11px] text-text-muted">{{ event.eventType }}</span>
+                      </div>
+
+                      <div class="mt-2 whitespace-pre-wrap break-words text-[12px] leading-5">{{ event.message }}</div>
+
+                      <div class="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-text-muted">
+                        <span>{{ $t('platform.openai.codexDialog.stage') }}: {{ event.stage || '-' }}</span>
+                        <span>{{ $t('platform.openai.codexDialog.source') }}: {{ event.source || '-' }}</span>
+                        <span>{{ $t('platform.openai.codexDialog.eventType') }}: {{ event.eventType || '-' }}</span>
+                        <span>{{ $t('platform.openai.codexDialog.sequence') }}: {{ event.sequence }}</span>
+                        <span v-if="event.upstreamStatusCode">{{ $t('platform.openai.codexDialog.httpStatus') }}: {{ event.upstreamStatusCode }}</span>
+                        <span v-if="event.websocketStage">{{ $t('platform.openai.codexDialog.websocketStage') }}: {{ event.websocketStage }}</span>
+                        <span v-if="event.websocketProxyType">{{ $t('platform.openai.codexDialog.websocketProxyType') }}: {{ event.websocketProxyType }}</span>
+                        <span v-if="event.websocketProxyEndpoint">{{ $t('platform.openai.codexDialog.websocketProxyEndpoint') }}: {{ event.websocketProxyEndpoint }}</span>
+                        <span v-if="event.websocketUpstreamTarget">{{ $t('platform.openai.codexDialog.websocketUpstreamTarget') }}: {{ event.websocketUpstreamTarget }}</span>
+                        <span v-if="typeof event.websocketRetryable === 'boolean'">{{ $t('platform.openai.codexDialog.websocketRetryable') }}: {{ String(event.websocketRetryable) }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -995,11 +1124,17 @@ const logAccountFilter = ref('')
 const logModelFilter = ref('')
 const logStatusFilter = ref('')
 const logRange = ref('7d')
+const selectedLogId = ref('')
+const requestEvents = ref([])
+const isLoadingRequestEvents = ref(false)
 
 // 图表相关状态
 const isLoadingChart = ref(false)
 const dailyStats = ref([])
 const dailyStatsSeries = ref([])
+const selectedLog = computed(() =>
+  logPage.value.items.find(log => log.id === selectedLogId.value) || null
+)
 
 const resolvedDailyStatsSeries = computed(() => {
   if (!Array.isArray(dailyStatsSeries.value) || dailyStatsSeries.value.length === 0) {
@@ -1027,6 +1162,7 @@ const resolvedDailyStatsSeries = computed(() => {
 let pollTimer = null
 let accessConfigSaveTimer = null
 let unlistenRelayHealth = null
+let requestEventsLoadToken = 0
 
 // 防抖保存访问配置
 const saveAccessConfigDebounced = () => {
@@ -1103,6 +1239,15 @@ const formatDuration = (ms) => {
   return `${(n / 3600000).toFixed(1)}h`
 }
 
+const formatEventTs = (timestampMs) => {
+  const n = Number(timestampMs || 0)
+  if (!n) return '-'
+  const date = new Date(n)
+  if (Number.isNaN(date.getTime())) return '-'
+  const pad = (value, width = 2) => String(value).padStart(width, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
+}
+
 const formatLogFormat = (value) => {
   const normalized = String(value || '').trim()
   switch (normalized) {
@@ -1151,6 +1296,21 @@ const buildLogStatusTooltip = (log) => {
   if (log.upstreamCfRay) {
     lines.push(`cf-ray: ${String(log.upstreamCfRay).trim()}`)
   }
+  if (log.websocketStage) {
+    lines.push(`${$t('platform.openai.codexDialog.websocketStage')}: ${String(log.websocketStage).trim()}`)
+  }
+  if (log.websocketProxyType) {
+    lines.push(`${$t('platform.openai.codexDialog.websocketProxyType')}: ${String(log.websocketProxyType).trim()}`)
+  }
+  if (log.websocketProxyEndpoint) {
+    lines.push(`${$t('platform.openai.codexDialog.websocketProxyEndpoint')}: ${String(log.websocketProxyEndpoint).trim()}`)
+  }
+  if (log.websocketUpstreamTarget) {
+    lines.push(`${$t('platform.openai.codexDialog.websocketUpstreamTarget')}: ${String(log.websocketUpstreamTarget).trim()}`)
+  }
+  if (typeof log.websocketRetryable === 'boolean') {
+    lines.push(`${$t('platform.openai.codexDialog.websocketRetryable')}: ${String(log.websocketRetryable)}`)
+  }
 
   return lines.join('\n')
 }
@@ -1178,6 +1338,19 @@ const buildLogErrorTooltip = (log) => {
   }
 
   return lines.join('\n')
+}
+
+const getRequestEventStatusBadgeClass = (status) => {
+  switch (String(status || '').trim()) {
+    case 'success':
+      return 'badge--success-tech'
+    case 'cancelled':
+      return 'badge--warning-tech'
+    case 'error':
+      return 'badge--danger-tech'
+    default:
+      return 'badge--warning-tech'
+  }
 }
 
 const copyText = async (text) => {
@@ -1747,6 +1920,66 @@ const getLogAccountLabel = () => {
   return account?.email || logAccountFilter.value
 }
 
+const loadRequestEvents = async (requestId = selectedLogId.value) => {
+  const normalizedRequestId = String(requestId || '').trim()
+  const currentLoadToken = ++requestEventsLoadToken
+
+  if (!normalizedRequestId) {
+    requestEvents.value = []
+    isLoadingRequestEvents.value = false
+    return
+  }
+
+  isLoadingRequestEvents.value = true
+  try {
+    const raw = await invoke('get_codex_request_events', { requestId: normalizedRequestId })
+    if (currentLoadToken !== requestEventsLoadToken) return
+    requestEvents.value = Array.isArray(raw) ? toCamel(raw) : []
+  } catch {
+    if (currentLoadToken !== requestEventsLoadToken) return
+    requestEvents.value = []
+  } finally {
+    if (currentLoadToken === requestEventsLoadToken) {
+      isLoadingRequestEvents.value = false
+    }
+  }
+}
+
+const syncSelectedLog = async () => {
+  const items = Array.isArray(logPage.value.items) ? logPage.value.items : []
+  if (items.length === 0) {
+    selectedLogId.value = ''
+    requestEvents.value = []
+    isLoadingRequestEvents.value = false
+    requestEventsLoadToken += 1
+    return
+  }
+
+  const hasCurrentSelection = items.some(log => log.id === selectedLogId.value)
+  if (!hasCurrentSelection) {
+    selectedLogId.value = items[0].id
+    return
+  }
+
+  if (activeTab.value === 'logs' && selectedLogId.value) {
+    await loadRequestEvents(selectedLogId.value)
+  }
+}
+
+const selectLog = async (logId) => {
+  const normalizedLogId = String(logId || '').trim()
+  if (!normalizedLogId) return
+
+  if (selectedLogId.value === normalizedLogId) {
+    if (activeTab.value === 'logs') {
+      await loadRequestEvents(normalizedLogId)
+    }
+    return
+  }
+
+  selectedLogId.value = normalizedLogId
+}
+
 const selectMemberScope = async (value, close) => {
   selectedMemberCode.value = value
   close()
@@ -1832,6 +2065,7 @@ const loadLogs = async () => {
     }
     const raw = await invoke('query_codex_logs_from_storage', { query })
     logPage.value = toCamel(raw)
+    await syncSelectedLog()
   } catch {
     // 静默失败
   }
@@ -1895,6 +2129,21 @@ watch(publicBaseUrlInput, (newVal, oldVal) => {
   if (newVal !== oldVal && isPublicBaseUrlDirty.value) {
     saveAccessConfigDebounced()
   }
+})
+
+watch(selectedLogId, async (newValue, oldValue) => {
+  if (newValue === oldValue) return
+  if (activeTab.value !== 'logs') return
+  await loadRequestEvents(newValue)
+})
+
+watch(activeTab, async (newValue, oldValue) => {
+  if (newValue === oldValue || newValue !== 'logs') return
+  if (selectedLogId.value) {
+    await loadRequestEvents(selectedLogId.value)
+    return
+  }
+  await syncSelectedLog()
 })
 
 watch(selectedMemberCode, async (newValue, oldValue) => {

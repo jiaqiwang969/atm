@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use super::models::{
     DailyStats, DailyStatsResponse, LogPage, LogQuery, MemberDailyStatsSeries, ModelTokenStats,
-    PeriodTokenStats, RequestLog,
+    PeriodTokenStats, RequestEvent, RequestLog,
 };
 
 /// 日志存储管理器
@@ -91,6 +91,11 @@ impl CodexLogStorage {
                 upstream_status_code INTEGER,
                 upstream_request_id TEXT,
                 upstream_cf_ray TEXT,
+                websocket_stage TEXT,
+                websocket_proxy_type TEXT,
+                websocket_proxy_endpoint TEXT,
+                websocket_upstream_target TEXT,
+                websocket_retryable INTEGER,
                 date_key INTEGER NOT NULL
             )",
             [],
@@ -102,6 +107,11 @@ impl CodexLogStorage {
         ensure_column_exists(conn, "codex_requests", "upstream_status_code", "INTEGER")?;
         ensure_column_exists(conn, "codex_requests", "upstream_request_id", "TEXT")?;
         ensure_column_exists(conn, "codex_requests", "upstream_cf_ray", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "websocket_stage", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "websocket_proxy_type", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "websocket_proxy_endpoint", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "websocket_upstream_target", "TEXT")?;
+        ensure_column_exists(conn, "codex_requests", "websocket_retryable", "INTEGER")?;
         ensure_column_exists(conn, "codex_requests", "gateway_profile_id", "TEXT")?;
         ensure_column_exists(conn, "codex_requests", "gateway_profile_name", "TEXT")?;
         ensure_column_exists(conn, "codex_requests", "member_code", "TEXT")?;
@@ -142,6 +152,44 @@ impl CodexLogStorage {
         )
         .map_err(|e| format!("Failed to create member_code index: {}", e))?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS codex_request_events (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                sequence INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                source TEXT NOT NULL,
+                event_type TEXT,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL,
+                upstream_status_code INTEGER,
+                upstream_request_id TEXT,
+                upstream_cf_ray TEXT,
+                websocket_stage TEXT,
+                websocket_proxy_type TEXT,
+                websocket_proxy_endpoint TEXT,
+                websocket_upstream_target TEXT,
+                websocket_retryable INTEGER,
+                date_key INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| format!("Failed to create request event table: {}", e))?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_request_events_request_id_ts
+             ON codex_request_events(request_id, timestamp_ms ASC, sequence ASC)",
+            [],
+        )
+        .map_err(|e| format!("Failed to create request event request index: {}", e))?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_request_events_date_key
+             ON codex_request_events(date_key)",
+            [],
+        )
+        .map_err(|e| format!("Failed to create request event date index: {}", e))?;
+
         Ok(())
     }
 
@@ -164,10 +212,12 @@ impl CodexLogStorage {
                  (id, timestamp, account_id, account_email, model, format,
                   input_tokens, output_tokens, total_tokens, status,
                   error_message, request_duration_ms, request_path, upstream_path,
-                  upstream_status_code, upstream_request_id, upstream_cf_ray, date_key,
+                  upstream_status_code, upstream_request_id, upstream_cf_ray,
+                  websocket_stage, websocket_proxy_type, websocket_proxy_endpoint,
+                  websocket_upstream_target, websocket_retryable, date_key,
                   gateway_profile_id, gateway_profile_name, member_code, role_title,
                   display_label, api_key_suffix, color)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
                 params![
                     log.id.clone(),
                     log.timestamp,
@@ -186,6 +236,11 @@ impl CodexLogStorage {
                     log.upstream_status_code.map(i64::from),
                     log.upstream_request_id.clone(),
                     log.upstream_cf_ray.clone(),
+                    log.websocket_stage.clone(),
+                    log.websocket_proxy_type.clone(),
+                    log.websocket_proxy_endpoint.clone(),
+                    log.websocket_upstream_target.clone(),
+                    log.websocket_retryable.map(i64::from),
                     date_key,
                     log.gateway_profile_id.clone(),
                     log.gateway_profile_name.clone(),
@@ -204,11 +259,70 @@ impl CodexLogStorage {
         Ok(())
     }
 
+    fn write_request_events_internal(&self, events: &[RequestEvent]) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.get_connection()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin request event transaction: {}", e))?;
+
+        for event in events {
+            let date_key = calculate_date_key(event.timestamp_ms.div_euclid(1000));
+
+            tx.execute(
+                "INSERT OR REPLACE INTO codex_request_events
+                 (id, request_id, timestamp_ms, sequence, stage, source, event_type,
+                  status, message, upstream_status_code, upstream_request_id,
+                  upstream_cf_ray, websocket_stage, websocket_proxy_type,
+                  websocket_proxy_endpoint, websocket_upstream_target,
+                  websocket_retryable, date_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    event.id.clone(),
+                    event.request_id.clone(),
+                    event.timestamp_ms,
+                    event.sequence,
+                    event.stage.clone(),
+                    event.source.clone(),
+                    event.event_type.clone(),
+                    event.status.clone(),
+                    event.message.clone(),
+                    event.upstream_status_code.map(i64::from),
+                    event.upstream_request_id.clone(),
+                    event.upstream_cf_ray.clone(),
+                    event.websocket_stage.clone(),
+                    event.websocket_proxy_type.clone(),
+                    event.websocket_proxy_endpoint.clone(),
+                    event.websocket_upstream_target.clone(),
+                    event.websocket_retryable.map(i64::from),
+                    date_key,
+                ],
+            )
+            .map_err(|e| format!("Failed to insert request event: {}", e))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Failed to commit request events: {}", e))?;
+        Ok(())
+    }
+
     /// 添加日志（立即写入数据库）
     pub async fn add_log(&self, log: RequestLog) {
         // 直接写入数据库，不使用缓冲区
         if let Err(e) = self.write_logs_internal(&[log]) {
             eprintln!("[CodexLog] Failed to write log to database: {}", e);
+        }
+    }
+
+    pub async fn add_request_event(&self, event: RequestEvent) {
+        if let Err(e) = self.write_request_events_internal(&[event]) {
+            eprintln!(
+                "[CodexLog] Failed to write request event to database: {}",
+                e
+            );
         }
     }
 
@@ -240,6 +354,11 @@ impl CodexLogStorage {
                 upstream_status_code,
                 upstream_request_id,
                 upstream_cf_ray,
+                websocket_stage,
+                websocket_proxy_type,
+                websocket_proxy_endpoint,
+                websocket_upstream_target,
+                websocket_retryable,
                 gateway_profile_id,
                 gateway_profile_name,
                 member_code,
@@ -336,13 +455,18 @@ impl CodexLogStorage {
                         .and_then(|value| u16::try_from(value).ok()),
                     upstream_request_id: row.get(15)?,
                     upstream_cf_ray: row.get(16)?,
-                    gateway_profile_id: row.get(17)?,
-                    gateway_profile_name: row.get(18)?,
-                    member_code: row.get(19)?,
-                    role_title: row.get(20)?,
-                    display_label: row.get(21)?,
-                    api_key_suffix: row.get(22)?,
-                    color: row.get(23)?,
+                    websocket_stage: row.get(17)?,
+                    websocket_proxy_type: row.get(18)?,
+                    websocket_proxy_endpoint: row.get(19)?,
+                    websocket_upstream_target: row.get(20)?,
+                    websocket_retryable: row.get::<_, Option<i64>>(21)?.map(|value| value != 0),
+                    gateway_profile_id: row.get(22)?,
+                    gateway_profile_name: row.get(23)?,
+                    member_code: row.get(24)?,
+                    role_title: row.get(25)?,
+                    display_label: row.get(26)?,
+                    api_key_suffix: row.get(27)?,
+                    color: row.get(28)?,
                 })
             })
             .map_err(|e| format!("Failed to execute query: {}", e))?;
@@ -352,6 +476,73 @@ impl CodexLogStorage {
         }
 
         Ok(LogPage { total, items })
+    }
+
+    pub fn get_request_events(&self, request_id: &str) -> Result<Vec<RequestEvent>, String> {
+        let trimmed_request_id = request_id.trim();
+        if trimmed_request_id.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conn = self.get_connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    id,
+                    request_id,
+                    timestamp_ms,
+                    sequence,
+                    stage,
+                    source,
+                    event_type,
+                    status,
+                    message,
+                    upstream_status_code,
+                    upstream_request_id,
+                    upstream_cf_ray,
+                    websocket_stage,
+                    websocket_proxy_type,
+                    websocket_proxy_endpoint,
+                    websocket_upstream_target,
+                    websocket_retryable
+                 FROM codex_request_events
+                 WHERE request_id = ?1
+                 ORDER BY timestamp_ms ASC, sequence ASC",
+            )
+            .map_err(|e| format!("Failed to prepare request events query: {}", e))?;
+
+        let rows = stmt
+            .query_map([trimmed_request_id], |row| {
+                Ok(RequestEvent {
+                    id: row.get(0)?,
+                    request_id: row.get(1)?,
+                    timestamp_ms: row.get(2)?,
+                    sequence: row.get(3)?,
+                    stage: row.get(4)?,
+                    source: row.get(5)?,
+                    event_type: row.get(6)?,
+                    status: row.get(7)?,
+                    message: row.get(8)?,
+                    upstream_status_code: row
+                        .get::<_, Option<i64>>(9)?
+                        .and_then(|value| u16::try_from(value).ok()),
+                    upstream_request_id: row.get(10)?,
+                    upstream_cf_ray: row.get(11)?,
+                    websocket_stage: row.get(12)?,
+                    websocket_proxy_type: row.get(13)?,
+                    websocket_proxy_endpoint: row.get(14)?,
+                    websocket_upstream_target: row.get(15)?,
+                    websocket_retryable: row.get::<_, Option<i64>>(16)?.map(|value| value != 0),
+                })
+            })
+            .map_err(|e| format!("Failed to execute request events query: {}", e))?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| format!("Failed to read request event row: {}", e))?);
+        }
+
+        Ok(items)
     }
 
     /// 获取模型统计
@@ -690,19 +881,36 @@ impl CodexLogStorage {
 
     /// 清空所有日志
     pub fn clear_all(&self) -> Result<usize, String> {
-        let conn = self.get_connection()?;
-        let count = conn
+        let mut conn = self.get_connection()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin clear transaction: {}", e))?;
+        let count = tx
             .execute("DELETE FROM codex_requests", [])
             .map_err(|e| format!("Failed to clear logs: {}", e))?;
+        tx.execute("DELETE FROM codex_request_events", [])
+            .map_err(|e| format!("Failed to clear request events: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit clear transaction: {}", e))?;
         Ok(count)
     }
 
     /// 删除指定日期之前的日志
     pub fn delete_before(&self, date_key: i64) -> Result<usize, String> {
-        let conn = self.get_connection()?;
-        let count = conn
+        let mut conn = self.get_connection()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin delete transaction: {}", e))?;
+        let count = tx
             .execute("DELETE FROM codex_requests WHERE date_key < ?1", [date_key])
             .map_err(|e| format!("Failed to delete old logs: {}", e))?;
+        tx.execute(
+            "DELETE FROM codex_request_events WHERE date_key < ?1",
+            [date_key],
+        )
+        .map_err(|e| format!("Failed to delete old request events: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit delete transaction: {}", e))?;
         Ok(count)
     }
 
