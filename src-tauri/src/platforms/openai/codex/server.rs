@@ -1524,13 +1524,11 @@ fn normalize_subsequent_websocket_request(
     Ok(root)
 }
 
-fn normalize_websocket_request_envelope(mut root: Value) -> Result<Value, String> {
-    let Some(obj) = root.as_object_mut() else {
+fn normalize_websocket_request_envelope(root: Value) -> Result<Value, String> {
+    let Some(_obj) = root.as_object() else {
         return Err("Websocket request payload must be a JSON object".to_string());
     };
 
-    obj.remove("type");
-    obj.insert("stream".to_string(), Value::Bool(true));
     Ok(root)
 }
 
@@ -2980,7 +2978,7 @@ mod tests {
     use warp::http::HeaderValue;
 
     #[test]
-    fn websocket_initial_create_normalizes_into_streaming_response_body() {
+    fn websocket_initial_create_preserves_websocket_event_envelope() {
         let mut normalizer = ResponsesWebSocketRequestNormalizer::default();
 
         let normalized = normalizer
@@ -2988,8 +2986,11 @@ mod tests {
             .unwrap();
         let root: Value = serde_json::from_slice(&normalized).unwrap();
 
-        assert_eq!(root.get("type"), None);
-        assert_eq!(root.get("stream").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            root.get("type").and_then(Value::as_str),
+            Some("response.create")
+        );
+        assert_eq!(root.get("stream"), None);
         assert_eq!(root.get("model").and_then(Value::as_str), Some("gpt-5"));
         assert_eq!(
             root.pointer("/input/0/role").and_then(Value::as_str),
@@ -3024,7 +3025,10 @@ mod tests {
         let root: Value = serde_json::from_slice(&normalized).unwrap();
         let input = root.get("input").and_then(Value::as_array).unwrap();
 
-        assert_eq!(root.get("type"), None);
+        assert_eq!(
+            root.get("type").and_then(Value::as_str),
+            Some("response.append")
+        );
         assert_eq!(root.get("model").and_then(Value::as_str), Some("gpt-5"));
         assert_eq!(
             root.get("instructions").and_then(Value::as_str),
