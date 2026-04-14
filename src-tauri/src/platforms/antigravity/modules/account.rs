@@ -84,9 +84,6 @@ pub async fn fetch_quota_with_retry(
     app_handle: &tauri::AppHandle,
     account: &mut Account,
 ) -> Result<QuotaData, String> {
-    println!("=== fetch_quota_with_retry ===");
-    println!("account.email: {}", account.email);
-
     // 1. 基于时间的检查 - 先确保 Token 有效
     let token = match oauth::ensure_fresh_token(&account.token).await {
         Ok(token) => token,
@@ -102,7 +99,6 @@ pub async fn fetch_quota_with_retry(
     };
 
     if token.access_token != account.token.access_token {
-        println!("Token refreshed, updating account");
         account.token = token.clone();
         account.updated_at = chrono::Utc::now().timestamp();
 
@@ -130,7 +126,6 @@ pub async fn fetch_quota_with_retry(
     }
 
     // 2. 尝试查询
-    println!("Attempting to fetch quota...");
     let result = quota::fetch_quota(&account.token.access_token).await;
 
     if let Ok((ref _quota, ref project_id)) = result {
@@ -143,7 +138,6 @@ pub async fn fetch_quota_with_retry(
     // 3. 处理 401 错误
     if let Err(ref e) = result {
         if e.contains("401") {
-            println!("Got 401 error, forcing token refresh...");
             // 强制刷新
             let token_res = match oauth::refresh_access_token(&account.token.refresh_token).await {
                 Ok(token_res) => token_res,
@@ -172,7 +166,6 @@ pub async fn fetch_quota_with_retry(
             storage::save_account(app_handle, account).await?;
 
             // 重试查询
-            println!("Retrying quota fetch with new token...");
             let retry_result = quota::fetch_quota(&new_token.access_token).await;
             if let Ok((ref _quota, ref project_id)) = retry_result {
                 if project_id.is_some() && *project_id != account.token.project_id {

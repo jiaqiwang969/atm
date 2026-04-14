@@ -75,9 +75,7 @@ impl<T: SyncableAccount> GenericLocalStorage<T> {
         }
     }
 
-    fn read_store(&self) -> Result<AccountStore<T>, StorageError> {
-        let _guard = self.lock.lock().unwrap();
-
+    fn read_store_locked(&self) -> Result<AccountStore<T>, StorageError> {
         if !self.storage_path.exists() {
             return Ok(AccountStore::default());
         }
@@ -100,9 +98,7 @@ impl<T: SyncableAccount> GenericLocalStorage<T> {
         Ok(store)
     }
 
-    fn write_store(&self, store: &AccountStore<T>) -> Result<(), StorageError> {
-        let _guard = self.lock.lock().unwrap();
-
+    fn write_store_locked(&self, store: &AccountStore<T>) -> Result<(), StorageError> {
         if let Some(parent) = self.storage_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -121,15 +117,37 @@ impl<T: SyncableAccount> GenericLocalStorage<T> {
         }
     }
 
+    fn read_store(&self) -> Result<AccountStore<T>, StorageError> {
+        let _guard = self.lock.lock().unwrap();
+        self.read_store_locked()
+    }
+
+    fn write_store(&self, store: &AccountStore<T>) -> Result<(), StorageError> {
+        let _guard = self.lock.lock().unwrap();
+        self.write_store_locked(store)
+    }
+
+    fn update_store<R>(
+        &self,
+        op: impl FnOnce(&mut AccountStore<T>) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let _guard = self.lock.lock().unwrap();
+        let mut store = self.read_store_locked()?;
+        let result = op(&mut store)?;
+        self.write_store_locked(&store)?;
+        Ok(result)
+    }
+
     pub async fn get_current_account_id(&self) -> Result<Option<String>, StorageError> {
         let store = self.read_store()?;
         Ok(store.current_account_id)
     }
 
     pub async fn set_current_account_id(&self, id: Option<String>) -> Result<(), StorageError> {
-        let mut store = self.read_store()?;
-        store.current_account_id = id;
-        self.write_store(&store)
+        self.update_store(|store| {
+            store.current_account_id = id;
+            Ok(())
+        })
     }
 
     pub async fn replace_all(
@@ -172,14 +190,45 @@ impl<T: SyncableAccount> GenericLocalStorage<T> {
             return Ok(());
         }
 
-        let mut store = self.read_store()?;
-        let mut account_index = HashMap::with_capacity(store.accounts.len() + accounts.len());
+        self.update_store(|store| {
+            let mut account_index = HashMap::with_capacity(store.accounts.len() + accounts.len());
 
-        for (index, account) in store.accounts.iter().enumerate() {
-            account_index.insert(account.id().to_string(), index);
-        }
+            for (index, account) in store.accounts.iter().enumerate() {
+                account_index.insert(account.id().to_string(), index);
+            }
 
-        for account in accounts {
+            for account in accounts {
+                let mut account = account.clone();
+                account.set_deleted(false);
+
+                if account.version() <= 0 {
+                    account.set_version(store.next_version());
+                } else if account.version() > store.version {
+                    store.version = account.version();
+                }
+
+                let account_id = account.id().to_string();
+
+                if let Some(existing_index) = account_index.get(&account_id).copied() {
+                    store.accounts[existing_index] = account;
+                } else {
+                    let insert_index = store.accounts.len();
+                    store.accounts.push(account);
+                    account_index.insert(account_id.clone(), insert_index);
+                }
+
+                store.deletions.retain(|deleted| deleted.id != account_id);
+            }
+
+            Ok(())
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: SyncableAccount> AccountStorage<T> for GenericLocalStorage<T> {
+    async fn save_account(&self, account: &T) -> Result<(), StorageError> {
+        self.update_store(|store| {
             let mut account = account.clone();
             account.set_deleted(false);
 
@@ -190,41 +239,12 @@ impl<T: SyncableAccount> GenericLocalStorage<T> {
             }
 
             let account_id = account.id().to_string();
+            store.accounts.retain(|a| a.id() != account_id);
+            store.accounts.push(account);
+            store.deletions.retain(|d| d.id != account_id);
 
-            if let Some(existing_index) = account_index.get(&account_id).copied() {
-                store.accounts[existing_index] = account;
-            } else {
-                let insert_index = store.accounts.len();
-                store.accounts.push(account);
-                account_index.insert(account_id.clone(), insert_index);
-            }
-
-            store.deletions.retain(|deleted| deleted.id != account_id);
-        }
-
-        self.write_store(&store)
-    }
-}
-
-#[async_trait::async_trait]
-impl<T: SyncableAccount> AccountStorage<T> for GenericLocalStorage<T> {
-    async fn save_account(&self, account: &T) -> Result<(), StorageError> {
-        let mut store = self.read_store()?;
-        let mut account = account.clone();
-        account.set_deleted(false);
-
-        if account.version() <= 0 {
-            account.set_version(store.next_version());
-        } else if account.version() > store.version {
-            store.version = account.version();
-        }
-
-        let account_id = account.id().to_string();
-        store.accounts.retain(|a| a.id() != account_id);
-        store.accounts.push(account);
-        store.deletions.retain(|d| d.id != account_id);
-
-        self.write_store(&store)
+            Ok(())
+        })
     }
 
     async fn load_accounts(&self) -> Result<Vec<T>, StorageError> {
@@ -249,24 +269,24 @@ impl<T: SyncableAccount> AccountStorage<T> for GenericLocalStorage<T> {
     }
 
     async fn delete_account(&self, id: &str) -> Result<bool, StorageError> {
-        let mut store = self.read_store()?;
-        let initial_len = store.accounts.len();
+        self.update_store(|store| {
+            let initial_len = store.accounts.len();
 
-        store.accounts.retain(|a| a.id() != id);
-        store.deletions.retain(|d| d.id != id);
+            store.accounts.retain(|a| a.id() != id);
+            store.deletions.retain(|d| d.id != id);
 
-        let version = store.next_version();
-        store.deletions.push(DeletedRecord {
-            id: id.to_string(),
-            version,
-        });
+            let version = store.next_version();
+            store.deletions.push(DeletedRecord {
+                id: id.to_string(),
+                version,
+            });
 
-        if store.current_account_id.as_deref() == Some(id) {
-            store.current_account_id = store.accounts.first().map(|a| a.id().to_string());
-        }
+            if store.current_account_id.as_deref() == Some(id) {
+                store.current_account_id = store.accounts.first().map(|a| a.id().to_string());
+            }
 
-        self.write_store(&store)?;
-        Ok(store.accounts.len() < initial_len)
+            Ok(store.accounts.len() < initial_len)
+        })
     }
 
     async fn clear_all_accounts(&self) -> Result<(), StorageError> {

@@ -83,17 +83,9 @@ pub async fn antigravity_fetch_quota(
     app: AppHandle,
     account_id: String,
 ) -> Result<Account, String> {
-    println!("=== antigravity_fetch_quota ===");
-    println!("account_id: {}", account_id);
-
     let mut acc = storage::load_account(&app, &account_id).await?;
-    println!("Loaded account: {}", acc.email);
-
     let quota = account::fetch_quota_with_retry(&app, &mut acc).await?;
-    println!("Fetched quota: {:?}", quota);
-
     account::update_account_quota(&app, &account_id, quota.clone()).await?;
-    println!("Updated account quota");
 
     // 重新加载账户以获取更新后的完整数据
     let updated_acc = storage::load_account(&app, &account_id).await?;

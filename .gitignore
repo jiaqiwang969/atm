@@ -7,4 +7,5 @@ target/
 dist/
 .cursor/
 .claude/
+.DS_Store
 nul

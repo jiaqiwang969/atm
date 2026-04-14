@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "tauri:dev:restart": "node scripts/tauri-dev-restart.mjs",
     "docs:dev": "pnpm --prefix docs docs:dev",
     "docs:build": "pnpm --prefix docs docs:build",
     "docs:preview": "pnpm --prefix docs docs:preview"
