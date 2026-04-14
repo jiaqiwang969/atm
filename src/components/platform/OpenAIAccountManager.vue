@@ -97,17 +97,26 @@
       <template v-else>
         <div v-if="accounts.length > 0" :class="viewMode === 'table' ? 'px-3 pt-3' : 'px-1'">
           <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <div class="rounded-xl border border-border/70 bg-surface px-4 py-3">
+            <button
+              class="rounded-xl border border-border/70 bg-surface px-4 py-3 text-left transition hover:border-border hover:bg-surface-hover"
+              @click="focusAllAccountsView"
+            >
               <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.total') }}</div>
               <div class="mt-2 text-2xl font-semibold text-text">{{ accounts.length }}</div>
               <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.totalHint') }}</div>
-            </div>
-            <div class="rounded-xl border border-success/25 bg-success/5 px-4 py-3">
+            </button>
+            <button
+              class="rounded-xl border border-success/25 bg-success/5 px-4 py-3 text-left transition hover:border-success/45 hover:bg-success/10"
+              @click="focusRefreshableAccountsView"
+            >
               <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.refreshable') }}</div>
               <div class="mt-2 text-2xl font-semibold text-success">{{ refreshableOAuthCount }}</div>
               <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.refreshableHint') }}</div>
-            </div>
-            <div class="rounded-xl border border-warning/30 bg-warning/10 px-4 py-3">
+            </button>
+            <button
+              class="rounded-xl border border-warning/30 bg-warning/10 px-4 py-3 text-left transition hover:border-warning/50 hover:bg-warning/15"
+              @click="focusInvalidAccountsView"
+            >
               <div class="flex items-start justify-between gap-3">
                 <div>
                   <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.invalid') }}</div>
@@ -116,18 +125,21 @@
                 <button
                   v-if="invalidTagCount > 0"
                   class="btn btn--secondary btn--sm shrink-0"
-                  @click="selectInvalidAccounts"
+                  @click.stop="selectInvalidAccounts"
                 >
                   {{ $t('platform.openai.selectInvalidAccounts') }}
                 </button>
               </div>
               <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.invalidHint') }}</div>
-            </div>
-            <div class="rounded-xl border border-danger/25 bg-danger/5 px-4 py-3">
+            </button>
+            <button
+              class="rounded-xl border border-danger/25 bg-danger/5 px-4 py-3 text-left transition hover:border-danger/45 hover:bg-danger/10"
+              @click="focusForbiddenAccountsView"
+            >
               <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.forbidden') }}</div>
               <div class="mt-2 text-2xl font-semibold text-danger">{{ forbiddenAccountCount }}</div>
               <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.forbiddenHint') }}</div>
-            </div>
+            </button>
           </div>
 
           <div
@@ -351,6 +363,16 @@
             <button
               :class="[
                 'btn btn--sm',
+                selectedStatusFilter === 'refreshable' ? 'btn--primary' : 'btn--secondary'
+              ]"
+              @click="selectStatusFilter('refreshable')"
+            >
+              <span>{{ $t('platform.openai.filter.refreshable') }}</span>
+              <span class="ml-1 opacity-70">({{ statusStatistics.refreshable }})</span>
+            </button>
+            <button
+              :class="[
+                'btn btn--sm',
                 selectedStatusFilter === 'active' ? 'btn--primary' : 'btn--secondary'
               ]"
               @click="selectStatusFilter('active')"
@@ -559,6 +581,7 @@
           </svg>
           <span>{{ $t('platform.openai.selectInvalidAccounts') }}</span>
         </button>
+
       </div>
     </ActionToolbar>
 
@@ -574,7 +597,7 @@
         <button
           @click="batchRefreshTokensSelected"
           class="btn btn--icon btn--ghost"
-          :disabled="isBatchRefreshing"
+          :disabled="isBatchRefreshing || isBatchDeleting"
           v-tooltip="$t('platform.openai.batchRefreshToken')"
         >
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
@@ -586,7 +609,7 @@
         <button
           @click="batchRefreshSelected"
           class="btn btn--icon btn--ghost"
-          :disabled="isBatchRefreshing"
+          :disabled="isBatchRefreshing || isBatchDeleting"
           v-tooltip="$t('platform.openai.batchRefresh')"
         >
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
@@ -598,6 +621,7 @@
         <button
           @click="handleBatchExport"
           class="btn btn--icon btn--ghost"
+          :disabled="isBatchDeleting"
           v-tooltip="$t('accountCard.batchExport')"
         >
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
@@ -609,6 +633,7 @@
         <button
           @click="showBatchTagEditor = true"
           class="btn btn--icon btn--ghost"
+          :disabled="isBatchDeleting"
           v-tooltip="$t('tokenList.batchEditTag')"
         >
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
@@ -620,11 +645,13 @@
         <button
           @click="showBatchDeleteSelectedConfirm"
           class="btn btn--icon btn--ghost text-danger hover:bg-danger-muted"
+          :disabled="isBatchDeleting"
           v-tooltip="$t('common.batchDelete')"
         >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+          <svg v-if="!isBatchDeleting" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
             <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" />
           </svg>
+          <span v-else class="btn-spinner text-danger" aria-hidden="true"></span>
         </button>
       </template>
     </BatchToolbar>
@@ -805,6 +832,7 @@ const pageSizeOptions = [10, 20, 50, 100, 200]
 // 批量操作
 const selectedAccountIds = ref(new Set())
 const isBatchRefreshing = ref(false)
+const isBatchDeleting = ref(false)
 const isRefreshingAll = ref(false)
 const showBatchTagEditor = ref(false)
 
@@ -922,6 +950,7 @@ const getAccountById = (accountId) => {
 const statusStatistics = computed(() => {
   const stats = {
     total: accounts.value.length,
+    refreshable: 0,
     active: 0,
     expired: 0,
     forbidden: 0,
@@ -929,6 +958,9 @@ const statusStatistics = computed(() => {
   }
 
   accounts.value.forEach(account => {
+    if (isQuotaRefreshEligible(account)) {
+      stats.refreshable++
+    }
     stats[getAccountStatus(account)]++
   })
 
@@ -1005,7 +1037,12 @@ const filteredAccounts = computed(() => {
 
   // 状态筛选
   if (selectedStatusFilter.value) {
-    result = result.filter(account => getAccountStatus(account) === selectedStatusFilter.value)
+    result = result.filter(account => {
+      if (selectedStatusFilter.value === 'refreshable') {
+        return isQuotaRefreshEligible(account)
+      }
+      return getAccountStatus(account) === selectedStatusFilter.value
+    })
   }
 
   // 标签筛选
@@ -1492,6 +1529,36 @@ const clearSelection = () => {
   selectedAccountIds.value = new Set()
 }
 
+const resetSummaryView = () => {
+  searchQuery.value = ''
+  selectedStatusFilter.value = null
+  selectedTypeFilter.value = null
+  selectedPlanFilter.value = null
+  selectedTags.value = new Set()
+  tagFilterMode.value = 'include'
+  clearSelection()
+  currentPage.value = 1
+}
+
+const focusAllAccountsView = () => {
+  resetSummaryView()
+}
+
+const focusRefreshableAccountsView = () => {
+  resetSummaryView()
+  selectedStatusFilter.value = 'refreshable'
+}
+
+const focusInvalidAccountsView = () => {
+  resetSummaryView()
+  selectedTags.value = new Set([INVALID_SYSTEM_TAG])
+}
+
+const focusForbiddenAccountsView = () => {
+  resetSummaryView()
+  selectedStatusFilter.value = 'forbidden'
+}
+
 const selectInvalidAccounts = () => {
   const invalidIds = accounts.value
     .filter(isAccountRtInvalid)
@@ -1502,6 +1569,7 @@ const selectInvalidAccounts = () => {
     return
   }
 
+  focusInvalidAccountsView()
   selectedAccountIds.value = new Set(invalidIds)
   window.$notify?.success($t('platform.openai.selectInvalidAccountsSuccess', { count: invalidIds.length }))
 }
@@ -1550,26 +1618,82 @@ const batchRefreshTokensSelected = async () => {
   }
 }
 
-const showBatchDeleteSelectedConfirm = () => {
-  handleBatchDeleteSelected()
+const showBatchDeleteSelectedConfirm = async () => {
+  const selectedIds = Array.from(selectedAccountIds.value)
+
+  if (selectedIds.length === 0) {
+    window.$notify?.warning($t('platform.openai.messages.noSelection'))
+    return
+  }
+
+  const message = $t('platform.openai.messages.batchDeleteConfirm', { count: selectedIds.length })
+  const confirmed = window.$confirm
+    ? await window.$confirm({
+        title: $t('common.batchDelete'),
+        message,
+        confirmText: $t('common.delete'),
+        cancelText: $t('common.cancel'),
+        variant: 'danger'
+      })
+    : window.confirm(message)
+
+  if (!confirmed) return
+
+  await handleBatchDeleteSelected(selectedIds)
 }
 
-const handleBatchDeleteSelected = async () => {
+const handleBatchDeleteSelected = async (selectedIds = Array.from(selectedAccountIds.value)) => {
+  if (selectedIds.length === 0 || isBatchDeleting.value) return
+
+  const nextDeletingIds = new Set(deletingIds.value)
+  selectedIds.forEach(accountId => nextDeletingIds.add(accountId))
+  deletingIds.value = nextDeletingIds
+  isBatchDeleting.value = true
+
   try {
-    for (const accountId of selectedAccountIds.value) {
+    let successCount = 0
+    let failedCount = 0
+    const deletedIds = new Set()
+
+    for (const accountId of selectedIds) {
       const account = accounts.value.find(a => a.id === accountId)
-      await invoke('openai_delete_account', { accountId })
-      if (account) {
-        markItemDeletion(account)
+      try {
+        await invoke('openai_delete_account', { accountId })
+        deletedIds.add(accountId)
+        successCount++
+        if (account) {
+          markItemDeletion(account)
+        }
+      } catch (error) {
+        failedCount++
+        console.error(`Failed to delete account ${accountId}:`, error)
       }
     }
-    selectedAccountIds.value = new Set()
-    await loadAccounts()
-    refreshCodexPoolQuietly()
-    window.$notify?.success($t('platform.openai.messages.deleteSuccess'))
+
+    if (successCount > 0) {
+      selectedAccountIds.value = new Set(
+        Array.from(selectedAccountIds.value).filter(accountId => !deletedIds.has(accountId))
+      )
+      await loadAccounts()
+      refreshCodexPoolQuietly()
+
+      if (failedCount > 0) {
+        window.$notify?.warning($t('platform.openai.batchDeletePartialSuccess', { success: successCount, failed: failedCount }))
+      } else {
+        window.$notify?.success($t('platform.openai.batchDeleteSuccess', { count: successCount }))
+      }
+      return
+    }
+
+    window.$notify?.error($t('platform.openai.batchDeleteAllFailed', { count: selectedIds.length }))
   } catch (error) {
     console.error('Failed to batch delete accounts:', error)
     window.$notify?.error($t('platform.openai.messages.deleteFailed', { error: error?.message || error }))
+  } finally {
+    const remainingDeletingIds = new Set(deletingIds.value)
+    selectedIds.forEach(accountId => remainingDeletingIds.delete(accountId))
+    deletingIds.value = remainingDeletingIds
+    isBatchDeleting.value = false
   }
 }
 

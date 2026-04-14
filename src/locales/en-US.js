@@ -1599,12 +1599,14 @@ export default {
       noOAuthAccountsSelected: 'No refreshable OAuth accounts selected',
       noInvalidAccounts: 'There are no invalid accounts to select',
       selectInvalidAccounts: 'Select invalid accounts',
-      selectInvalidAccountsSuccess: 'Selected {count} invalid accounts',
+      selectInvalidAccountsSuccess: 'Selected {count} invalid accounts and switched to the isolated view',
       allAccountsMarkedForSync: 'All {count} accounts marked for sync',
       export: 'Export Accounts',
       exportSuccess: 'Accounts exported successfully',
       exportFailed: 'Export failed',
       exportSavedHint: 'File saved to default download directory',
+      batchDeletePartialSuccess: 'Deleted {success} accounts, {failed} failed to delete',
+      batchDeleteAllFailed: 'Failed to delete all {count} selected accounts',
       summary: {
         total: 'Total Accounts',
         totalHint: 'All locally stored accounts',
@@ -1619,6 +1621,7 @@ export default {
       },
       filter: {
         all: 'All',
+        refreshable: 'Refreshable OAuth',
         active: 'Active',
         expired: 'Expired',
         forbidden: 'Forbidden',
