@@ -3,7 +3,8 @@
     class="bg-surface border border-border rounded-lg p-3 cursor-pointer relative group transition-all duration-150 hover:bg-hover hover:border-border-strong"
     :class="{
       'opacity-60 pointer-events-none': isDeleting,
-      'border-accent bg-accent/5': isSelected
+      'border-accent bg-accent/5': isSelected,
+      'border-warning/40 bg-warning/5 hover:bg-warning/10 hover:border-warning/50': isRtInvalid && !isSelected
     }"
     @click="handleCardClick"
   >
@@ -50,8 +51,8 @@
       <button
         @click="$emit('switch', account.id)"
         class="w-7 h-7 rounded border-none bg-surface text-text-secondary cursor-pointer flex items-center justify-center shadow-sm hover:bg-hover hover:text-accent transition-colors"
-        :disabled="isSwitching"
-        v-tooltip="$t('platform.openai.switch')"
+        :disabled="isSwitchDisabled"
+        v-tooltip="switchTooltip"
       >
         <svg v-if="!isSwitching" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
           <path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/>
@@ -64,8 +65,8 @@
         v-if="!isApiAccount"
         @click="$emit('refresh-quota', account.id)"
         class="w-7 h-7 rounded border-none bg-surface text-text-secondary cursor-pointer flex items-center justify-center shadow-sm hover:bg-hover hover:text-accent transition-colors"
-        :disabled="isRefreshing"
-        v-tooltip="$t('platform.openai.actions.refreshQuota')"
+        :disabled="isQuotaRefreshDisabled"
+        v-tooltip="refreshQuotaTooltip"
       >
         <svg v-if="!isRefreshing" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
           <path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
@@ -305,26 +306,35 @@
           <span>{{ $t('subscriptions.fields.tag') }}</span>
         </div>
         <div class="flex-1 text-[13px]">
+          <div class="flex flex-wrap items-center gap-1">
+            <span
+              v-if="isRtInvalid"
+              class="badge badge--sm border-warning/30 bg-warning/15 text-warning"
+              v-tooltip="$t('platform.openai.rtInvalid')"
+            >
+              {{ $t('platform.openai.filter.invalidTag') }}
+            </span>
           <!-- 添加标签按钮（无标签时显示） -->
-          <span
-            v-if="!account.tag"
-            class="inline-flex items-center gap-0.5 px-1.5 py-0.5 border border-dashed border-border rounded text-text-muted text-xs cursor-pointer hover:border-accent hover:text-accent transition-colors"
-            @click.stop="openTagEditor"
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
-            </svg>
-            {{ $t('tokenList.clickToAddTag') }}
-          </span>
-          <!-- 标签（有标签时显示） -->
-          <span
-            v-else
-            class="badge editable badge--sm"
-            :style="{ '--tag-color': account.tag_color || DEFAULT_TAG_COLOR }"
-            @click.stop="openTagEditor"
-          >
-            {{ account.tag }}
-          </span>
+            <span
+              v-if="!account.tag"
+              class="inline-flex items-center gap-0.5 px-1.5 py-0.5 border border-dashed border-border rounded text-text-muted text-xs cursor-pointer hover:border-accent hover:text-accent transition-colors"
+              @click.stop="openTagEditor"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
+              </svg>
+              {{ $t('tokenList.clickToAddTag') }}
+            </span>
+            <!-- 标签（有标签时显示） -->
+            <span
+              v-else
+              class="badge editable badge--sm"
+              :style="{ '--tag-color': account.tag_color || DEFAULT_TAG_COLOR }"
+              @click.stop="openTagEditor"
+            >
+              {{ account.tag }}
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -420,6 +430,30 @@ const statusDotClass = computed(() => {
 const statusLabel = computed(() => {
   if (props.isCurrent) return $t('platform.antigravity.status.current')
   return ''
+})
+
+const isRtInvalid = computed(() => props.account.rt_invalid === true)
+
+const isSwitchDisabled = computed(() => {
+  return props.isSwitching || isRtInvalid.value
+})
+
+const switchTooltip = computed(() => {
+  return isRtInvalid.value ? $t('platform.openai.rtInvalid') : $t('platform.openai.switch')
+})
+
+const isQuotaRefreshDisabled = computed(() => {
+  return props.isRefreshing || props.account.quota?.is_forbidden === true || isRtInvalid.value
+})
+
+const refreshQuotaTooltip = computed(() => {
+  if (props.account.quota?.is_forbidden) {
+    return $t('platform.antigravity.quotaForbidden')
+  }
+  if (isRtInvalid.value) {
+    return $t('platform.openai.rtInvalid')
+  }
+  return $t('platform.openai.actions.refreshQuota')
 })
 
 // 隐藏邮箱

@@ -9,6 +9,7 @@ use crate::http_client::create_proxy_client;
 use crate::platforms::openai::models::{
     IdTokenClaims, OpenAIOAuthSession, OpenAITokenInfo, OpenAIUserInfo, TokenResponse,
 };
+use crate::proxy_helper::ProxyClient;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -17,6 +18,7 @@ const DEFAULT_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const DEFAULT_SCOPES: &str = "openid profile email offline_access";
 const REFRESH_SCOPES: &str = "openid profile email";
 const SESSION_TTL_SECS: u64 = 30 * 60;
+const TOKEN_REQUEST_MAX_ATTEMPTS: usize = 3;
 
 fn generate_random_bytes(length: usize) -> Vec<u8> {
     let mut rng = rand::thread_rng();
@@ -101,6 +103,40 @@ pub fn is_session_expired(session: &OpenAIOAuthSession) -> bool {
         > Duration::from_secs(SESSION_TTL_SECS)
 }
 
+fn is_retryable_token_request_error(error: &reqwest::Error) -> bool {
+    if error.is_timeout() || error.is_connect() {
+        return true;
+    }
+
+    crate::platforms::openai::modules::account::is_transient_transport_error(&error.to_string())
+}
+
+async fn post_token_form_with_retry(
+    client: &ProxyClient,
+    params: &HashMap<&str, &str>,
+    failure_prefix: &str,
+) -> Result<reqwest::Response, String> {
+    let mut last_error = None;
+
+    for attempt in 1..=TOKEN_REQUEST_MAX_ATTEMPTS {
+        match client.post(TOKEN_URL).form(params).send().await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                last_error = Some(format!("{}: {}", failure_prefix, error));
+                if attempt < TOKEN_REQUEST_MAX_ATTEMPTS && is_retryable_token_request_error(&error)
+                {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+                    continue;
+                }
+            }
+        }
+
+        break;
+    }
+
+    Err(last_error.unwrap_or_else(|| failure_prefix.to_string()))
+}
+
 pub async fn exchange_code(
     code: &str,
     code_verifier: &str,
@@ -114,12 +150,8 @@ pub async fn exchange_code(
     params.insert("redirect_uri", redirect_uri);
     params.insert("code_verifier", code_verifier);
 
-    let response = client
-        .post(TOKEN_URL)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| format!("Token exchange request failed: {}", e))?;
+    let response =
+        post_token_form_with_retry(&client, &params, "Token exchange request failed").await?;
 
     if response.status().is_success() {
         response
@@ -140,12 +172,7 @@ pub async fn refresh_token(refresh_token: &str) -> Result<TokenResponse, String>
     params.insert("client_id", CLIENT_ID);
     params.insert("scope", REFRESH_SCOPES);
 
-    let response = client
-        .post(TOKEN_URL)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| format!("Refresh request failed: {}", e))?;
+    let response = post_token_form_with_retry(&client, &params, "Refresh request failed").await?;
 
     if response.status().is_success() {
         response

@@ -11,12 +11,6 @@ pub async fn fetch_quota(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> Result<QuotaData, String> {
-    println!("=== OpenAI fetch_quota ===");
-    println!(
-        "access_token: {}...",
-        &access_token.chars().take(20).collect::<String>()
-    );
-
     let client = create_proxy_client()?;
     let resolved_account_id = resolve_chatgpt_account_id(chatgpt_account_id, access_token);
 
@@ -40,17 +34,14 @@ pub async fn fetch_quota(
         match request.send().await {
             Ok(response) => {
                 let status = response.status();
-                println!("Response status (attempt {}): {}", attempt, status);
 
                 if status == reqwest::StatusCode::UNAUTHORIZED {
-                    println!("Token expired or invalid (401)");
                     return Err("HTTP 401: Token expired or invalid".to_string());
                 }
 
                 if status == reqwest::StatusCode::PAYMENT_REQUIRED
                     || status == reqwest::StatusCode::FORBIDDEN
                 {
-                    println!("Account is forbidden ({})", status);
                     let mut quota = QuotaData::new();
                     quota.is_forbidden = true;
                     return Ok(quota);
@@ -60,31 +51,22 @@ pub async fn fetch_quota(
 
                 if status.is_success() {
                     match serde_json::from_str::<WhamUsageResponse>(&body) {
-                        Ok(wham) => {
-                            let quota = QuotaData::from_wham_usage(&wham);
-                            println!("Successfully parsed quota from wham response");
-                            println!("  5h used: {:?}%", quota.codex_5h_used_percent);
-                            println!("  7d used: {:?}%", quota.codex_7d_used_percent);
-                            return Ok(quota);
-                        }
+                        Ok(wham) => return Ok(QuotaData::from_wham_usage(&wham)),
                         Err(e) => {
                             let msg = format!(
                                 "Failed to parse wham usage response: {}; body: {}",
                                 e,
                                 truncate_for_error(&body)
                             );
-                            println!("{}", msg);
                             last_error = Some(msg);
                         }
                     }
                 } else {
                     let msg = format_http_error(status, &body);
-                    println!("{}", msg);
                     last_error = Some(msg);
                 }
             }
             Err(e) => {
-                println!("Request failed (attempt {}): {}", attempt, e);
                 last_error = Some(format!("Request failed: {}", e));
                 if attempt < max_retries {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -93,9 +75,7 @@ pub async fn fetch_quota(
         }
     }
 
-    let final_error = last_error.unwrap_or_else(|| "Quota fetch failed after retries".to_string());
-    println!("Quota fetch failed: {}", final_error);
-    Err(final_error)
+    Err(last_error.unwrap_or_else(|| "Quota fetch failed after retries".to_string()))
 }
 
 fn resolve_chatgpt_account_id(

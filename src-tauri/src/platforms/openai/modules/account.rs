@@ -1,25 +1,94 @@
 use crate::platforms::openai::models::{Account, AccountType, QuotaData, TokenData};
 use crate::platforms::openai::modules::{oauth, quota};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use tokio::sync::Mutex as TokioMutex;
+
+static ACCOUNT_REFRESH_LOCKS: LazyLock<StdMutex<HashMap<String, Arc<TokioMutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+const INVALID_REFRESH_TOKEN_MESSAGE: &str =
+    "Refresh token is invalid or already rotated; please sign in again";
+
+fn get_account_refresh_lock(account_id: &str) -> Arc<TokioMutex<()>> {
+    let mut locks = ACCOUNT_REFRESH_LOCKS.lock().unwrap();
+    locks
+        .entry(account_id.to_string())
+        .or_insert_with(|| Arc::new(TokioMutex::new(())))
+        .clone()
+}
+
+pub async fn with_account_refresh_lock<T, F, Fut>(account_id: &str, op: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    let lock = get_account_refresh_lock(account_id);
+    let _guard = lock.lock().await;
+    op().await
+}
+
+pub fn invalid_refresh_token_error_message() -> String {
+    INVALID_REFRESH_TOKEN_MESSAGE.to_string()
+}
+
+pub fn is_invalid_refresh_token_error(error: &str) -> bool {
+    error.contains("refresh_token_reused")
+        || error.contains("invalid_grant")
+        || error.contains(INVALID_REFRESH_TOKEN_MESSAGE)
+}
+
+pub fn is_transient_transport_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "error sending request for url",
+        "error trying to connect",
+        "connection closed via error",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+        "peer closed connection",
+        "operation timed out",
+        "timed out",
+        "deadline has elapsed",
+        "dns error",
+        "temporary failure in name resolution",
+        "failed to lookup address information",
+        "network is unreachable",
+        "no route to host",
+        "tls handshake eof",
+        "proxy connect",
+        "tunnel error",
+        "channel closed",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+pub fn ensure_refreshable_oauth_account(account: &Account, action: &str) -> Result<(), String> {
+    if account.account_type == AccountType::API {
+        return Err(format!("API accounts do not support {}", action));
+    }
+    if account.rt_invalid {
+        return Err(invalid_refresh_token_error_message());
+    }
+    Ok(())
+}
 
 /// 带有重试机制的配额查询
 pub async fn fetch_quota_with_retry(account: &mut Account) -> Result<QuotaData, String> {
-    println!("=== OpenAI fetch_quota_with_retry ===");
-    println!("account.email: {}", account.email);
-
-    // API 账号不支持配额查询
-    if account.account_type == AccountType::API {
-        return Err("API accounts do not support quota fetching".to_string());
-    }
+    ensure_refreshable_oauth_account(account, "quota fetching")?;
 
     // 1. 尝试刷新 Token（提前 5 天刷新），失败则 fallback 用现有 token
     match refresh_token_if_needed(account, 432000, false).await {
-        Ok(refreshed) => {
-            if refreshed {
-                println!("Token refreshed, updating account");
-            }
-        }
+        Ok(_) => {}
         Err(e) => {
-            println!("Token refresh failed (will try existing token): {}", e);
+            if account.rt_invalid || is_invalid_refresh_token_error(&e) {
+                return Err(invalid_refresh_token_error_message());
+            }
         }
     }
 
@@ -35,8 +104,6 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> Result<QuotaData, 
     // 3. 处理 401 错误 - 强制刷新 token 后重试
     if let Err(ref e) = result {
         if e.contains("401") || e.contains("unauthorized") {
-            println!("Got 401 error, trying force token refresh...");
-
             match refresh_token_if_needed(account, 0, true).await {
                 Ok(true) => {
                     let new_access_token =
@@ -46,7 +113,6 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> Result<QuotaData, 
                             .map(|t| t.access_token.clone())
                             .ok_or_else(|| "OAuth account missing token".to_string())?;
 
-                    println!("Retrying quota fetch with new token...");
                     let retry = quota::fetch_quota(
                         &new_access_token,
                         account.chatgpt_account_id.as_deref(),
@@ -55,14 +121,19 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> Result<QuotaData, 
                     if let Err(ref e) = retry {
                         if e.contains("401") || e.contains("unauthorized") {
                             account.rt_invalid = true;
+                            return Err(invalid_refresh_token_error_message());
                         }
                     }
                     return retry;
                 }
                 Ok(false) => {
                     account.rt_invalid = true;
+                    return Err(invalid_refresh_token_error_message());
                 }
                 Err(e) => {
+                    if account.rt_invalid || is_invalid_refresh_token_error(&e) {
+                        return Err(invalid_refresh_token_error_message());
+                    }
                     return Err(format!("Token refresh failed: {}", e));
                 }
             }
@@ -89,6 +160,9 @@ pub async fn refresh_token_if_needed(
     // API 账号不支持 token 刷新
     if account.account_type == AccountType::API {
         return Ok(false);
+    }
+    if account.rt_invalid {
+        return Err(invalid_refresh_token_error_message());
     }
 
     let refresh_window_secs = refresh_window_secs.max(0);
@@ -124,7 +198,7 @@ pub async fn refresh_token_if_needed(
                 )
             }
             Err(e) => {
-                if e.contains("refresh_token_reused") || e.contains("invalid_grant") {
+                if is_invalid_refresh_token_error(&e) {
                     account.rt_invalid = true;
                 }
                 return Err(e);
@@ -134,7 +208,7 @@ pub async fn refresh_token_if_needed(
         match oauth::ensure_fresh_token_with_window(account_token, refresh_window_secs).await {
             Ok(token) => token,
             Err(e) => {
-                if e.contains("refresh_token_reused") || e.contains("invalid_grant") {
+                if is_invalid_refresh_token_error(&e) {
                     account.rt_invalid = true;
                 }
                 return Err(e);
@@ -179,4 +253,33 @@ pub fn backfill_openai_auth_json_if_missing(account: &mut Account) -> bool {
     let was_empty = has_empty_openai_auth_json(account);
     account.openai_auth_json = Some(auth_json);
     was_empty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_invalid_refresh_token_error, is_transient_transport_error};
+
+    #[test]
+    fn detects_invalid_refresh_token_errors() {
+        assert!(is_invalid_refresh_token_error(
+            "Token refresh failed: {\"code\":\"refresh_token_reused\"}"
+        ));
+        assert!(is_invalid_refresh_token_error("invalid_grant"));
+        assert!(!is_invalid_refresh_token_error(
+            "Request failed: error trying to connect"
+        ));
+    }
+
+    #[test]
+    fn detects_transient_transport_errors() {
+        assert!(is_transient_transport_error(
+            "Request failed: error sending request for url (https://chatgpt.com/backend-api/wham/usage): error trying to connect: connection closed via error"
+        ));
+        assert!(is_transient_transport_error(
+            "Token refresh failed: Refresh request failed: error sending request for url (https://auth.openai.com/oauth/token): operation timed out"
+        ));
+        assert!(!is_transient_transport_error(
+            "Token refresh failed: {\"error\":{\"code\":\"refresh_token_reused\"}}"
+        ));
+    }
 }

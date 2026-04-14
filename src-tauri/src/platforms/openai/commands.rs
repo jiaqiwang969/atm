@@ -7,7 +7,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use base64::Engine as _;
 
 use crate::AppState;
-use crate::platforms::openai::models::{Account, OpenAIAuthUrlResult, OpenAITokenInfo, TokenData};
+use crate::platforms::openai::models::{
+    Account, AccountType, OpenAIAuthUrlResult, OpenAITokenInfo, TokenData,
+};
 use crate::platforms::openai::modules::{account as account_module, oauth, oauth_server, storage};
 
 const OPENAI_IMPORT_PREVIEW_LIMIT: usize = 80;
@@ -259,39 +261,37 @@ pub async fn openai_set_current_account_id(
     storage::set_current_account_id(&app, account_id).await
 }
 
+fn ensure_openai_account_can_fetch_quota(account: &Account) -> Result<(), String> {
+    account_module::ensure_refreshable_oauth_account(account, "quota fetching")
+}
+
+fn ensure_openai_account_can_refresh_token(account: &Account) -> Result<(), String> {
+    account_module::ensure_refreshable_oauth_account(account, "token refresh")
+}
+
 /// 刷新账号配额，返回更新后的完整账户数据
 #[tauri::command]
 pub async fn openai_fetch_quota(app: AppHandle, account_id: String) -> Result<Account, String> {
-    println!("=== openai_fetch_quota ===");
-    println!("account_id: {}", account_id);
+    account_module::with_account_refresh_lock(&account_id, || async {
+        let mut acc = storage::load_account(&app, &account_id).await?;
 
-    let mut acc = storage::load_account(&app, &account_id).await?;
-    println!("Loaded account: {}", acc.email);
+        ensure_openai_account_can_fetch_quota(&acc)?;
 
-    // API 账号不支持配额查询
-    if acc.account_type == crate::platforms::openai::models::account::AccountType::API {
-        return Err("API accounts do not support quota fetching".to_string());
-    }
-
-    match account_module::fetch_quota_with_retry(&mut acc).await {
-        Ok(quota) => {
-            println!("Fetched quota: {:?}", quota);
-            acc.update_quota(quota);
+        match account_module::fetch_quota_with_retry(&mut acc).await {
+            Ok(quota) => acc.update_quota(quota),
+            Err(e) => {
+                // 保存状态变更（rt_invalid、token 更新等）后返回错误
+                let _ = storage::save_account(&app, &acc).await;
+                return Err(e);
+            }
         }
-        Err(e) => {
-            println!("Quota fetch failed: {}", e);
-            // 保存状态变更（rt_invalid、token 更新等）后返回错误
-            let _ = storage::save_account(&app, &acc).await;
-            return Err(e);
-        }
-    }
 
-    account_module::backfill_openai_auth_json_if_missing(&mut acc);
-    storage::save_account(&app, &acc).await?;
-    println!("Updated account quota");
+        account_module::backfill_openai_auth_json_if_missing(&mut acc);
+        storage::save_account(&app, &acc).await?;
 
-    let updated_acc = storage::load_account(&app, &account_id).await?;
-    Ok(updated_acc)
+        storage::load_account(&app, &account_id).await
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -310,23 +310,39 @@ pub async fn openai_refresh_all_quotas(app: AppHandle) -> Result<RefreshStats, S
     let mut failed = 0;
     let mut details = Vec::new();
 
-    for mut account in accounts {
+    for account in accounts {
         if account.rt_invalid {
             continue;
         }
-        match account_module::refresh_quota_and_backfill(&mut account).await {
-            Ok(_) => {
-                if let Err(e) = storage::save_account(&app, &account).await {
-                    failed += 1;
-                    details.push(format!("Account {}: Failed to save: {}", account.email, e));
-                } else {
-                    success += 1;
+        let account_id = account.id.clone();
+        match account_module::with_account_refresh_lock(&account_id, || async {
+            let mut account = storage::load_account(&app, &account_id).await?;
+            if account.account_type == AccountType::API || account.rt_invalid {
+                return Ok(false);
+            }
+
+            match account_module::refresh_quota_and_backfill(&mut account).await {
+                Ok(_) => {
+                    storage::save_account(&app, &account)
+                        .await
+                        .map_err(|e| format!("Account {}: Failed to save: {}", account.email, e))?;
+                    Ok(true)
+                }
+                Err(e) => {
+                    let _ = storage::save_account(&app, &account).await;
+                    Err(format!("Account {}: {}", account.email, e))
                 }
             }
+        })
+        .await
+        {
+            Ok(true) => {
+                success += 1;
+            }
+            Ok(false) => {}
             Err(e) => {
                 failed += 1;
-                details.push(format!("Account {}: {}", account.email, e));
-                let _ = storage::save_account(&app, &account).await;
+                details.push(e);
             }
         }
     }
@@ -361,31 +377,42 @@ pub async fn openai_refresh_account_token(
     refresh_window_secs: Option<i64>,
     force: Option<bool>,
 ) -> Result<TokenRefreshResult, String> {
-    let mut account = storage::load_account(&app, &account_id).await?;
+    account_module::with_account_refresh_lock(&account_id, || async {
+        let mut account = storage::load_account(&app, &account_id).await?;
 
-    // API 账号不支持 token 刷新
-    if account.account_type == crate::platforms::openai::models::account::AccountType::API {
-        return Ok(TokenRefreshResult {
-            account,
-            refreshed: false,
-        });
-    }
+        if account.account_type == AccountType::API {
+            return Ok(TokenRefreshResult {
+                account,
+                refreshed: false,
+            });
+        }
 
-    let window_secs = refresh_window_secs.unwrap_or(300);
-    let force = force.unwrap_or(false);
+        ensure_openai_account_can_refresh_token(&account)?;
 
-    let refreshed =
-        account_module::refresh_token_if_needed(&mut account, window_secs, force).await?;
-    if refreshed {
-        account_module::backfill_openai_auth_json_if_missing(&mut account);
-        storage::save_account(&app, &account).await?;
-    }
+        let window_secs = refresh_window_secs.unwrap_or(300);
+        let force = force.unwrap_or(false);
 
-    let updated = storage::load_account(&app, &account_id).await?;
-    Ok(TokenRefreshResult {
-        account: updated,
-        refreshed,
+        let refreshed =
+            match account_module::refresh_token_if_needed(&mut account, window_secs, force).await {
+                Ok(refreshed) => refreshed,
+                Err(e) => {
+                    let _ = storage::save_account(&app, &account).await;
+                    return Err(e);
+                }
+            };
+
+        if refreshed {
+            account_module::backfill_openai_auth_json_if_missing(&mut account);
+            storage::save_account(&app, &account).await?;
+        }
+
+        let updated = storage::load_account(&app, &account_id).await?;
+        Ok(TokenRefreshResult {
+            account: updated,
+            refreshed,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -394,8 +421,6 @@ pub async fn openai_refresh_all_tokens(
     refresh_window_secs: Option<i64>,
     force: Option<bool>,
 ) -> Result<TokenRefreshStats, String> {
-    use crate::platforms::openai::models::account::AccountType;
-
     let mut accounts = storage::list_accounts(&app).await?;
     let window_secs = refresh_window_secs.unwrap_or(300);
     let force = force.unwrap_or(false);
@@ -408,23 +433,40 @@ pub async fn openai_refresh_all_tokens(
     let mut failed = 0;
     let mut details = Vec::new();
 
-    for mut account in accounts {
-        match account_module::refresh_token_if_needed(&mut account, window_secs, force).await {
-            Ok(true) => {
-                if let Err(e) = storage::save_account(&app, &account).await {
-                    failed += 1;
-                    details.push(format!("Account {}: Failed to save: {}", account.email, e));
-                } else {
-                    refreshed += 1;
+    for account in accounts {
+        let account_id = account.id.clone();
+        match account_module::with_account_refresh_lock(&account_id, || async {
+            let mut account = storage::load_account(&app, &account_id).await?;
+            if account.account_type == AccountType::API || account.rt_invalid {
+                return Ok(None);
+            }
+
+            match account_module::refresh_token_if_needed(&mut account, window_secs, force).await {
+                Ok(true) => {
+                    account_module::backfill_openai_auth_json_if_missing(&mut account);
+                    storage::save_account(&app, &account)
+                        .await
+                        .map_err(|e| format!("Account {}: Failed to save: {}", account.email, e))?;
+                    Ok(Some(true))
+                }
+                Ok(false) => Ok(Some(false)),
+                Err(e) => {
+                    let _ = storage::save_account(&app, &account).await;
+                    Err(format!("Account {}: {}", account.email, e))
                 }
             }
-            Ok(false) => {
+        })
+        .await
+        {
+            Ok(Some(true)) => {
+                refreshed += 1;
+            }
+            Ok(Some(false)) | Ok(None) => {
                 skipped += 1;
             }
             Err(e) => {
                 failed += 1;
-                details.push(format!("Account {}: {}", account.email, e));
-                let _ = storage::save_account(&app, &account).await;
+                details.push(e);
             }
         }
     }
@@ -1345,42 +1387,37 @@ pub async fn openai_update_account(app: AppHandle, account: Account) -> Result<(
 /// 刷新账号（刷新 token）
 #[tauri::command]
 pub async fn openai_refresh_account(app: AppHandle, account_id: String) -> Result<Account, String> {
-    let mut acc = storage::load_account(&app, &account_id).await?;
+    account_module::with_account_refresh_lock(&account_id, || async {
+        let mut acc = storage::load_account(&app, &account_id).await?;
 
-    // API 账号不支持刷新 token
-    if acc.account_type == crate::platforms::openai::models::account::AccountType::API {
-        return Err("API accounts do not support token refresh".to_string());
-    }
+        if acc.account_type == AccountType::API {
+            return Err("API accounts do not support token refresh".to_string());
+        }
+        ensure_openai_account_can_refresh_token(&acc)?;
 
-    println!("=== OpenAI Refresh Account ===");
-    println!("Email: {}", acc.email);
-    println!("ChatGPT Account ID: {:?}", acc.chatgpt_account_id);
-
-    // 刷新 token（强制刷新，窗口 0）
-    match account_module::refresh_token_if_needed(&mut acc, 0, true).await {
-        Ok(true) => {
-            if let Some(id_token) = &acc.token.as_ref().and_then(|t| t.id_token.as_ref()) {
-                if let Some(user_info) = oauth::parse_id_token(id_token) {
-                    println!(
-                        "New ChatGPT Account ID from refresh: {:?}",
-                        user_info.chatgpt_account_id
-                    );
-                    if let Some(new_chatgpt_id) = user_info.chatgpt_account_id {
-                        acc.chatgpt_account_id = Some(new_chatgpt_id);
+        // 刷新 token（强制刷新，窗口 0）
+        match account_module::refresh_token_if_needed(&mut acc, 0, true).await {
+            Ok(true) => {
+                if let Some(id_token) = &acc.token.as_ref().and_then(|t| t.id_token.as_ref()) {
+                    if let Some(user_info) = oauth::parse_id_token(id_token) {
+                        if let Some(new_chatgpt_id) = user_info.chatgpt_account_id {
+                            acc.chatgpt_account_id = Some(new_chatgpt_id);
+                        }
                     }
                 }
+                account_module::backfill_openai_auth_json_if_missing(&mut acc);
+                storage::save_account(&app, &acc).await?;
             }
-            account_module::backfill_openai_auth_json_if_missing(&mut acc);
-            storage::save_account(&app, &acc).await?;
+            Ok(false) => {}
+            Err(e) => {
+                let _ = storage::save_account(&app, &acc).await;
+                return Err(e);
+            }
         }
-        Ok(false) => {}
-        Err(e) => {
-            let _ = storage::save_account(&app, &acc).await;
-            return Err(e);
-        }
-    }
 
-    Ok(acc)
+        Ok(acc)
+    })
+    .await
 }
 
 /// 启动 OAuth 授权流程（使用本地服务器自动处理回调）
@@ -1589,6 +1626,10 @@ pub async fn openai_switch_account(app: AppHandle, account_id: String) -> Result
 
     // 加载账号信息
     let account = storage::load_account(&app, &account_id).await?;
+
+    if account.account_type != AccountType::API && account.rt_invalid {
+        return Err("Invalid OAuth accounts cannot be switched".to_string());
+    }
 
     // 获取用户主目录并构造 .codex 路径
     let home_dir = app

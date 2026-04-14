@@ -94,86 +94,140 @@
         <p class="m-0">{{ $t('common.loading') }}</p>
       </div>
 
-      <!-- Empty State -->
-      <div v-else-if="showEmptyState" class="flex flex-col items-center justify-center py-[60px] px-5 text-text-secondary">
-        <div class="text-text-muted mb-[18px] opacity-60">
-          <img src="/icons/openai.svg" alt="OpenAI" width="64" height="64" />
-        </div>
-        <p class="mt-4 text-sm">{{ $t('common.noSearchResults') }}</p>
-      </div>
-
-      <!-- Account List -->
       <template v-else>
-        <!-- 卡片布局 -->
-        <div v-if="viewMode === 'card'" class="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3 p-1">
-          <AccountCard
-            v-for="account in paginatedAccounts"
-            :key="account.id"
-            :account="account"
-            :is-current="account.id === currentAccountId"
-            :is-switching="switchingAccountId === account.id"
-            :is-refreshing="refreshingIds.has(account.id)"
-            :is-deleting="deletingIds.has(account.id)"
-            :is-selected="selectedAccountIds.has(account.id)"
-            :selection-mode="isSelectionMode"
-            :show-real-email="showRealEmail"
-            :all-accounts="accounts"
-            @switch="handleSwitch"
-            @refresh="handleRefreshToken"
-            @refresh-quota="handleRefreshQuota"
-            @delete="handleDelete"
-            @select="toggleAccountSelection"
-            @account-updated="handleAccountUpdated"
-            @edit="handleEdit"
-          />
+        <div v-if="accounts.length > 0" :class="viewMode === 'table' ? 'px-3 pt-3' : 'px-1'">
+          <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <div class="rounded-xl border border-border/70 bg-surface px-4 py-3">
+              <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.total') }}</div>
+              <div class="mt-2 text-2xl font-semibold text-text">{{ accounts.length }}</div>
+              <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.totalHint') }}</div>
+            </div>
+            <div class="rounded-xl border border-success/25 bg-success/5 px-4 py-3">
+              <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.refreshable') }}</div>
+              <div class="mt-2 text-2xl font-semibold text-success">{{ refreshableOAuthCount }}</div>
+              <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.refreshableHint') }}</div>
+            </div>
+            <div class="rounded-xl border border-warning/30 bg-warning/10 px-4 py-3">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.invalid') }}</div>
+                  <div class="mt-2 text-2xl font-semibold text-warning">{{ invalidTagCount }}</div>
+                </div>
+                <button
+                  v-if="invalidTagCount > 0"
+                  class="btn btn--secondary btn--sm shrink-0"
+                  @click="selectInvalidAccounts"
+                >
+                  {{ $t('platform.openai.selectInvalidAccounts') }}
+                </button>
+              </div>
+              <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.invalidHint') }}</div>
+            </div>
+            <div class="rounded-xl border border-danger/25 bg-danger/5 px-4 py-3">
+              <div class="text-xs text-text-muted">{{ $t('platform.openai.summary.forbidden') }}</div>
+              <div class="mt-2 text-2xl font-semibold text-danger">{{ forbiddenAccountCount }}</div>
+              <div class="mt-1 text-xs text-text-muted">{{ $t('platform.openai.summary.forbiddenHint') }}</div>
+            </div>
+          </div>
+
+          <div
+            v-if="invalidTagCount > 0"
+            class="mt-3 flex flex-col gap-3 rounded-xl border border-warning/30 bg-warning/10 px-4 py-3 md:flex-row md:items-center md:justify-between"
+          >
+            <div>
+              <div class="text-sm font-medium text-warning">{{ $t('platform.openai.summary.invalidBannerTitle') }}</div>
+              <div class="mt-1 text-xs text-text-muted">
+                {{ $t('platform.openai.summary.invalidBannerDescription', { count: invalidTagCount }) }}
+              </div>
+            </div>
+            <button class="btn btn--secondary btn--sm self-start md:self-auto" @click="selectInvalidAccounts">
+              {{ $t('platform.openai.selectInvalidAccounts') }}
+            </button>
+          </div>
         </div>
 
-        <!-- 列表布局 -->
-        <div v-else class="table-container">
-          <table class="table table-fixed">
-            <thead>
-              <tr>
-                <th class="th w-11 text-center">
-                  <div class="inline-flex items-center justify-center h-5 cursor-pointer align-middle leading-none" @click="toggleSelectAll">
-                    <div class="checkbox-inner" :class="{ 'checked': isAllSelected || isPartialSelected }">
-                      <svg v-if="isAllSelected" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
-                      </svg>
-                      <svg v-else-if="isPartialSelected" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M19 13H5v-2h14v2z" />
-                      </svg>
-                    </div>
-                  </div>
-                </th>
-                <th class="th w-[60px]">{{ $t('platform.openai.table.tag') }}</th>
-                <th class="th">{{ $t('platform.openai.table.email') }}</th>
-                <th class="th w-[140px]">{{ $t('platform.openai.table.subscription') }}</th>
-                <th class="th">{{ $t('platform.openai.table.quota') }}</th>
-                <th class="th w-[110px] text-center">{{ $t('platform.openai.table.actions') }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <AccountTableRow
-                v-for="account in paginatedAccounts"
-                :key="account.id"
-                :account="account"
-                :is-current="account.id === currentAccountId"
-                :is-switching="switchingAccountId === account.id"
-                :is-refreshing="refreshingIds.has(account.id)"
-                :is-deleting="deletingIds.has(account.id)"
-                :is-selected="selectedAccountIds.has(account.id)"
-                :selection-mode="isSelectionMode"
-                :show-real-email="showRealEmail"
-                @switch="handleSwitch"
-                @refresh="handleRefreshToken"
-                @refresh-quota="handleRefreshQuota"
-                @delete="handleDelete"
-                @select="toggleAccountSelection"
-                @account-updated="handleAccountUpdated"
-              />
-            </tbody>
-          </table>
+        <!-- Empty State -->
+        <div v-if="showEmptyState" class="flex flex-col items-center justify-center py-[60px] px-5 text-text-secondary">
+          <div class="text-text-muted mb-[18px] opacity-60">
+            <img src="/icons/openai.svg" alt="OpenAI" width="64" height="64" />
+          </div>
+          <p class="mt-4 text-sm">{{ $t('common.noSearchResults') }}</p>
         </div>
+
+        <!-- Account List -->
+        <template v-else>
+          <!-- 卡片布局 -->
+          <div v-if="viewMode === 'card'" class="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3 p-1">
+            <AccountCard
+              v-for="account in paginatedAccounts"
+              :key="account.id"
+              :account="account"
+              :is-current="account.id === currentAccountId"
+              :is-switching="switchingAccountId === account.id"
+              :is-refreshing="refreshingIds.has(account.id)"
+              :is-deleting="deletingIds.has(account.id)"
+              :is-selected="selectedAccountIds.has(account.id)"
+              :selection-mode="isSelectionMode"
+              :show-real-email="showRealEmail"
+              :all-accounts="accounts"
+              @switch="handleSwitch"
+              @refresh="handleRefreshToken"
+              @refresh-quota="handleRefreshQuota"
+              @delete="handleDelete"
+              @select="toggleAccountSelection"
+              @account-updated="handleAccountUpdated"
+              @edit="handleEdit"
+            />
+          </div>
+
+          <!-- 列表布局 -->
+          <div v-else class="table-container">
+            <table class="table table-fixed">
+              <thead>
+                <tr>
+                  <th class="th w-11 text-center">
+                    <div class="inline-flex items-center justify-center h-5 cursor-pointer align-middle leading-none" @click="toggleSelectAll">
+                      <div class="checkbox-inner" :class="{ 'checked': isAllSelected || isPartialSelected }">
+                        <svg v-if="isAllSelected" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
+                        </svg>
+                        <svg v-else-if="isPartialSelected" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M19 13H5v-2h14v2z" />
+                        </svg>
+                      </div>
+                    </div>
+                  </th>
+                  <th class="th w-[60px]">{{ $t('platform.openai.table.tag') }}</th>
+                  <th class="th">{{ $t('platform.openai.table.email') }}</th>
+                  <th class="th w-[140px]">{{ $t('platform.openai.table.subscription') }}</th>
+                  <th class="th">{{ $t('platform.openai.table.quota') }}</th>
+                  <th class="th w-[110px] text-center">{{ $t('platform.openai.table.actions') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <AccountTableRow
+                  v-for="account in paginatedAccounts"
+                  :key="account.id"
+                  :account="account"
+                  :is-current="account.id === currentAccountId"
+                  :is-switching="switchingAccountId === account.id"
+                  :is-refreshing="refreshingIds.has(account.id)"
+                  :is-deleting="deletingIds.has(account.id)"
+                  :is-selected="selectedAccountIds.has(account.id)"
+                  :selection-mode="isSelectionMode"
+                  :show-real-email="showRealEmail"
+                  :all-accounts="accounts"
+                  @switch="handleSwitch"
+                  @refresh="handleRefreshToken"
+                  @refresh-quota="handleRefreshQuota"
+                  @delete="handleDelete"
+                  @select="toggleAccountSelection"
+                  @account-updated="handleAccountUpdated"
+                />
+              </tbody>
+            </table>
+          </div>
+        </template>
       </template>
       <template #pagination>
         <Pagination
@@ -324,11 +378,21 @@
               <span>{{ $t('platform.openai.filter.forbidden') }}</span>
               <span class="ml-1 opacity-70">({{ statusStatistics.forbidden }})</span>
             </button>
+            <button
+              :class="[
+                'btn btn--sm',
+                selectedStatusFilter === 'invalid' ? 'btn--primary' : 'btn--secondary'
+              ]"
+              @click="selectStatusFilter('invalid')"
+            >
+              <span>{{ $t('platform.openai.filter.invalid') }}</span>
+              <span class="ml-1 opacity-70">({{ statusStatistics.invalid }})</span>
+            </button>
           </div>
         </div>
 
         <!-- 标签筛选 -->
-        <div v-if="allTags.length > 0" class="flex flex-col gap-2">
+        <div v-if="hasTagFilters" class="flex flex-col gap-2">
           <span class="label">{{ $t('platform.openai.table.tag') }}</span>
           <div class="flex flex-wrap gap-2">
             <button
@@ -349,6 +413,14 @@
               <span class="ml-1 opacity-70">({{ accounts.length }})</span>
             </button>
             <button
+              v-if="invalidTagCount > 0"
+              :class="['btn btn--sm', selectedTags.has(INVALID_SYSTEM_TAG) ? 'btn--primary' : 'btn--secondary']"
+              @click="toggleTag(INVALID_SYSTEM_TAG)"
+            >
+              {{ $t('platform.openai.filter.invalidTag') }}
+              <span class="ml-1 opacity-70">({{ invalidTagCount }})</span>
+            </button>
+            <button
               v-for="tag in allTags"
               :key="tag"
               :class="['btn btn--sm', selectedTags.has(tag) ? 'btn--primary' : 'btn--secondary']"
@@ -358,8 +430,8 @@
               <span class="ml-1 opacity-70">({{ tagCounts[tag] || 0 }})</span>
             </button>
             <button
-              :class="['btn btn--sm', selectedTags.has('__no_tag__') ? 'btn--primary' : 'btn--secondary']"
-              @click="toggleTag('__no_tag__')"
+              :class="['btn btn--sm', selectedTags.has(NO_TAG_FILTER) ? 'btn--primary' : 'btn--secondary']"
+              @click="toggleTag(NO_TAG_FILTER)"
             >
               无标签
               <span class="ml-1 opacity-70">({{ noTagCount }})</span>
@@ -474,6 +546,18 @@
             <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
           </svg>
           <span>{{ $t('platform.openai.export') }}</span>
+        </button>
+
+        <button
+          v-if="invalidTagCount > 0"
+          class="btn btn--ghost btn--sm inline-flex items-center gap-2"
+          @click="selectInvalidAccounts"
+          v-tooltip="$t('platform.openai.selectInvalidAccounts')"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>
+          </svg>
+          <span>{{ $t('platform.openai.selectInvalidAccounts') }}</span>
         </button>
       </div>
     </ActionToolbar>
@@ -695,6 +779,8 @@ const selectedStatusFilter = ref(null)
 const selectedTypeFilter = ref(null)
 const selectedTags = ref(new Set())
 const tagFilterMode = ref('include')
+const INVALID_SYSTEM_TAG = '__system_invalid__'
+const NO_TAG_FILTER = '__no_tag__'
 const toolbarMode = ref('hidden')
 const toolbarSearchInputRef = ref(null)
 
@@ -766,8 +852,24 @@ const tagCounts = computed(() => {
   return counts
 })
 
+const invalidTagCount = computed(() => {
+  return accounts.value.filter(isAccountRtInvalid).length
+})
+
+const refreshableOAuthCount = computed(() => {
+  return accounts.value.filter(isQuotaRefreshEligible).length
+})
+
+const forbiddenAccountCount = computed(() => {
+  return accounts.value.filter(isAccountForbidden).length
+})
+
 const noTagCount = computed(() => {
   return accounts.value.filter(a => !a.tag?.trim()).length
+})
+
+const hasTagFilters = computed(() => {
+  return allTags.value.length > 0 || invalidTagCount.value > 0
 })
 
 // 状态判断 - 基于订阅到期时间
@@ -790,22 +892,44 @@ const isAccountForbidden = (account) => {
   return account.quota?.is_forbidden === true
 }
 
+const isAccountRtInvalid = (account) => {
+  return account.rt_invalid === true
+}
+
+const isSwitchEligible = (account) => {
+  return account && (account.account_type === 'api' || !isAccountRtInvalid(account))
+}
+
+const isTokenRefreshEligible = (account) => {
+  return account && account.account_type !== 'api' && !isAccountRtInvalid(account)
+}
+
+const getAccountStatus = (account) => {
+  if (isAccountForbidden(account)) return 'forbidden'
+  if (isAccountRtInvalid(account)) return 'invalid'
+  if (isAccountExpired(account)) return 'expired'
+  return 'active'
+}
+
+const isQuotaRefreshEligible = (account) => {
+  return account && account.account_type !== 'api' && !isAccountForbidden(account) && !isAccountRtInvalid(account)
+}
+
+const getAccountById = (accountId) => {
+  return accounts.value.find(account => account.id === accountId) || null
+}
+
 const statusStatistics = computed(() => {
   const stats = {
     total: accounts.value.length,
     active: 0,
     expired: 0,
-    forbidden: 0
+    forbidden: 0,
+    invalid: 0
   }
 
   accounts.value.forEach(account => {
-    if (isAccountForbidden(account)) {
-      stats.forbidden++
-    } else if (isAccountExpired(account)) {
-      stats.expired++
-    } else {
-      stats.active++
-    }
+    stats[getAccountStatus(account)]++
   })
 
   return stats
@@ -881,27 +1005,20 @@ const filteredAccounts = computed(() => {
 
   // 状态筛选
   if (selectedStatusFilter.value) {
-    result = result.filter(account => {
-      if (selectedStatusFilter.value === 'active') {
-        return !isAccountForbidden(account) && !isAccountExpired(account)
-      } else if (selectedStatusFilter.value === 'expired') {
-        return isAccountExpired(account)
-      } else if (selectedStatusFilter.value === 'forbidden') {
-        return isAccountForbidden(account)
-      }
-      return true
-    })
+    result = result.filter(account => getAccountStatus(account) === selectedStatusFilter.value)
   }
 
   // 标签筛选
   if (selectedTags.value.size > 0) {
-    const hasNoTagFilter = selectedTags.value.has('__no_tag__')
+    const hasNoTagFilter = selectedTags.value.has(NO_TAG_FILTER)
+    const hasInvalidTagFilter = selectedTags.value.has(INVALID_SYSTEM_TAG)
     const lowerSelectedTags = new Set(
       Array.from(selectedTags.value)
-        .filter(t => t !== '__no_tag__')
+        .filter(t => t !== NO_TAG_FILTER && t !== INVALID_SYSTEM_TAG)
         .map(tag => tag.toLowerCase())
     )
     result = result.filter(account => {
+      const matchesInvalidTag = hasInvalidTagFilter && isAccountRtInvalid(account)
       const tagName = account.tag?.trim() || ''
       const isNoTag = !tagName
       let matches = false
@@ -910,7 +1027,8 @@ const filteredAccounts = computed(() => {
       } else {
         matches = lowerSelectedTags.has(tagName.toLowerCase())
       }
-      return tagFilterMode.value === 'include' ? matches : !matches
+      const matchesAnyTag = matches || matchesInvalidTag
+      return tagFilterMode.value === 'include' ? matchesAnyTag : !matchesAnyTag
     })
   }
 
@@ -998,6 +1116,12 @@ const loadAccounts = async () => {
 }
 
 const handleRefresh = async (accountId) => {
+  const account = getAccountById(accountId)
+  if (!isTokenRefreshEligible(account)) {
+    window.$notify?.warning($t('platform.openai.messages.tokenRefreshUnsupported'))
+    return
+  }
+
   refreshingIds.value.add(accountId)
   try {
     await invoke('openai_refresh_account', { accountId })
@@ -1014,6 +1138,12 @@ const handleRefresh = async (accountId) => {
 
 // 刷新配额
 const handleRefreshQuota = async (accountId) => {
+  const account = getAccountById(accountId)
+  if (!isQuotaRefreshEligible(account)) {
+    window.$notify?.warning($t('platform.openai.messages.quotaRefreshUnsupported'))
+    return
+  }
+
   refreshingIds.value.add(accountId)
   try {
     const updatedAccount = await invoke('openai_fetch_quota', { accountId })
@@ -1039,14 +1169,15 @@ const handleRefreshQuota = async (accountId) => {
   }
 }
 
-// 刷新当前页所有配额（并行，仅 OAuth 账号，排除禁用账号）
+// 刷新当前页所有配额（并行，仅 OAuth 账号，排除禁用/失效账号）
 const handleRefreshCurrentPageQuota = async () => {
   isRefreshingAll.value = true
   try {
-    // 过滤掉 API 账号和被禁用的账号
-    const oauthAccounts = paginatedAccounts.value.filter(
-      account => account.account_type !== 'api' && !account.quota?.is_forbidden
-    )
+    const oauthAccounts = paginatedAccounts.value.filter(isQuotaRefreshEligible)
+    if (oauthAccounts.length === 0) {
+      window.$notify?.warning($t('platform.openai.messages.quotaRefreshUnsupported'))
+      return
+    }
     await Promise.allSettled(
       oauthAccounts.map((account) => handleRefreshQuota(account.id))
     )
@@ -1057,6 +1188,12 @@ const handleRefreshCurrentPageQuota = async () => {
 
 // 刷新 Token
 const handleRefreshToken = async (accountId) => {
+  const account = getAccountById(accountId)
+  if (!isTokenRefreshEligible(account)) {
+    window.$notify?.warning($t('platform.openai.messages.tokenRefreshUnsupported'))
+    return
+  }
+
   refreshingIds.value.add(accountId)
   try {
     const updatedAccount = await invoke('openai_refresh_account', { accountId })
@@ -1082,6 +1219,12 @@ const handleRefreshToken = async (accountId) => {
 }
 
 const handleSwitch = async (accountId) => {
+  const account = accounts.value.find(a => a.id === accountId)
+  if (!isSwitchEligible(account)) {
+    window.$notify?.warning($t('platform.openai.messages.invalidSwitchAccount'))
+    return
+  }
+
   switchingAccountId.value = accountId
   try {
     await invoke('openai_switch_account', { accountId })
@@ -1349,11 +1492,35 @@ const clearSelection = () => {
   selectedAccountIds.value = new Set()
 }
 
+const selectInvalidAccounts = () => {
+  const invalidIds = accounts.value
+    .filter(isAccountRtInvalid)
+    .map(account => account.id)
+
+  if (invalidIds.length === 0) {
+    window.$notify?.warning($t('platform.openai.noInvalidAccounts'))
+    return
+  }
+
+  selectedAccountIds.value = new Set(invalidIds)
+  window.$notify?.success($t('platform.openai.selectInvalidAccountsSuccess', { count: invalidIds.length }))
+}
+
 const batchRefreshSelected = async () => {
   isBatchRefreshing.value = true
   try {
+    const refreshableAccountIds = [...selectedAccountIds.value].filter(accountId => {
+      const account = accounts.value.find(a => a.id === accountId)
+      return isQuotaRefreshEligible(account)
+    })
+
+    if (refreshableAccountIds.length === 0) {
+      window.$notify?.warning($t('platform.openai.noOAuthAccountsSelected'))
+      return
+    }
+
     await Promise.allSettled(
-      [...selectedAccountIds.value].map((accountId) => handleRefreshQuota(accountId))
+      refreshableAccountIds.map((accountId) => handleRefreshQuota(accountId))
     )
   } finally {
     isBatchRefreshing.value = false
@@ -1363,10 +1530,10 @@ const batchRefreshSelected = async () => {
 const batchRefreshTokensSelected = async () => {
   isBatchRefreshing.value = true
   try {
-    // 过滤掉 API 账号，只刷新 OAuth 账号的 Token
+    // 过滤掉 API 账号和失效账号，只刷新可用 OAuth 账号的 Token
     const oauthAccountIds = [...selectedAccountIds.value].filter(accountId => {
       const account = accounts.value.find(a => a.id === accountId)
-      return account && account.account_type !== 'api'
+      return isTokenRefreshEligible(account)
     })
 
     if (oauthAccountIds.length === 0) {
