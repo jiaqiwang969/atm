@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use warp::http::{HeaderMap, Method, StatusCode};
@@ -43,6 +43,53 @@ const BUILTIN_UNSUPPORTED_PARAMS: &[&str] = &[
 const OVERLAPPING_WEBSOCKET_REQUEST_MESSAGE: &str =
     "Received a new websocket request before the previous request completed";
 const WEBSOCKET_TRANSPORT_ERROR_PREFIX: &str = "Upstream websocket transport failed: ";
+static CODEX_INCOMING_REQUEST_LOGGING_ENABLED: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("ATM_CODEX_DEBUG_REQUESTS")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+});
+
+fn should_log_codex_incoming_requests() -> bool {
+    *CODEX_INCOMING_REQUEST_LOGGING_ENABLED
+}
+
+fn is_builtin_unsupported_param(param: &str) -> bool {
+    BUILTIN_UNSUPPORTED_PARAMS.contains(&param)
+}
+
+fn builtin_unsupported_params() -> HashSet<String> {
+    BUILTIN_UNSUPPORTED_PARAMS
+        .iter()
+        .map(|param| (*param).to_string())
+        .collect()
+}
+
+fn persist_dynamic_unsupported_params(file_path: &std::path::Path, params: &HashSet<String>) {
+    let mut persisted: Vec<String> = params
+        .iter()
+        .filter(|param| !is_builtin_unsupported_param(param))
+        .cloned()
+        .collect();
+    persisted.sort();
+
+    if persisted.is_empty() {
+        let _ = std::fs::remove_file(file_path);
+        return;
+    }
+
+    if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+        if let Some(parent) = file_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(file_path, json);
+    }
+}
 
 /// 缓存 ChatGPT Codex 后端不支持的请求参数。
 /// 内存中用 HashSet 做快速查询，同时持久化到 JSON 文件，重启后自动恢复。
@@ -55,7 +102,7 @@ impl UnsupportedParamCache {
     /// 从 JSON 文件加载已知的不支持参数，文件不存在则用内置列表初始化
     pub fn load(app_data_dir: &std::path::Path) -> Self {
         let file_path = app_data_dir.join(UNSUPPORTED_PARAMS_FILE);
-        let mut params = if file_path.exists() {
+        let persisted_params = if file_path.exists() {
             std::fs::read_to_string(&file_path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -64,31 +111,19 @@ impl UnsupportedParamCache {
         } else {
             HashSet::new()
         };
+        let cached_dynamic_params: HashSet<String> = persisted_params
+            .iter()
+            .filter(|param| !is_builtin_unsupported_param(param))
+            .cloned()
+            .collect();
 
-        // 合并内置的已知不支持参数
-        let mut dirty = false;
-        for &p in BUILTIN_UNSUPPORTED_PARAMS {
-            if params.insert(p.to_string()) {
-                dirty = true;
-            }
+        if persisted_params != cached_dynamic_params {
+            persist_dynamic_unsupported_params(&file_path, &cached_dynamic_params);
         }
 
-        // 有新增则写回磁盘
-        if dirty {
-            let vec: Vec<&String> = params.iter().collect();
-            if let Ok(json) = serde_json::to_string_pretty(&vec) {
-                let _ = std::fs::create_dir_all(app_data_dir);
-                let _ = std::fs::write(&file_path, json);
-            }
-        }
+        let mut params = builtin_unsupported_params();
+        params.extend(cached_dynamic_params);
 
-        if !params.is_empty() {
-            println!(
-                "[Codex] Loaded {} cached unsupported params: {:?}",
-                params.len(),
-                params
-            );
-        }
         Self {
             params: RwLock::new(params),
             file_path,
@@ -100,10 +135,7 @@ impl UnsupportedParamCache {
         let mut set = self.params.write().await;
         if set.insert(param.clone()) {
             println!("[Codex] Caching unsupported param: {}", param);
-            let vec: Vec<&String> = set.iter().collect();
-            if let Ok(json) = serde_json::to_string_pretty(&vec) {
-                let _ = std::fs::write(&self.file_path, json);
-            }
+            persist_dynamic_unsupported_params(&self.file_path, &set);
         }
     }
 
@@ -231,7 +263,9 @@ async fn handle_passthrough(
     state: Arc<AppState>,
 ) -> Result<Box<dyn Reply>, Rejection> {
     let path = full_path.as_str().to_string();
-    println!("[Codex Server] Incoming request: {} {}", method, path);
+    if should_log_codex_incoming_requests() {
+        println!("[Codex Server] Incoming request: {} {}", method, path);
+    }
     if !is_supported_proxy_path(&path) {
         return Err(warp::reject::not_found());
     }
@@ -510,7 +544,9 @@ async fn handle_responses_websocket(
     state: Arc<AppState>,
 ) -> Result<Box<dyn Reply>, Rejection> {
     let path = full_path.as_str().to_string();
-    println!("[Codex Server] Incoming websocket upgrade: {}", path);
+    if should_log_codex_incoming_requests() {
+        println!("[Codex Server] Incoming websocket upgrade: {}", path);
+    }
 
     if !is_supported_websocket_proxy_path(&path) {
         return Err(warp::reject::not_found());
@@ -519,7 +555,7 @@ async fn handle_responses_websocket(
     ensure_codex_enabled(&state)?;
     let gateway_profile = validate_api_key(&state, &headers)?;
     let (pool, executor, logger, storage) = get_runtime_or_reject(&state)?;
-    let request_format = infer_request_format(&path).to_string();
+    let request_format = infer_websocket_request_format(&path).to_string();
     let fallback_upstream_path = map_upstream_path(&path).ok();
     let failure_log_metadata = build_upstream_log_metadata(
         Some(path.as_str()),
@@ -2207,6 +2243,14 @@ fn infer_request_format(path: &str) -> &'static str {
     }
 }
 
+fn infer_websocket_request_format(path: &str) -> &'static str {
+    if is_supported_websocket_proxy_path(path) {
+        "responses-websocket"
+    } else {
+        infer_request_format(path)
+    }
+}
+
 /// 规范化 Responses API 请求体的结果
 struct NormalizeResult {
     /// 规范化后的 body（None 表示无需修改）
@@ -3274,6 +3318,18 @@ mod tests {
         assert_eq!(
             infer_request_format("/v1/memories/trace_summarize"),
             "openai-memories-trace-summarize"
+        );
+    }
+
+    #[test]
+    fn infer_websocket_request_format_marks_responses_websocket_route() {
+        assert_eq!(
+            infer_websocket_request_format("/v1/responses"),
+            "responses-websocket"
+        );
+        assert_eq!(
+            infer_websocket_request_format("/backend-api/codex/responses"),
+            "responses-websocket"
         );
     }
 

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use super::models::{
     DailyStats, DailyStatsResponse, LogPage, LogQuery, MemberDailyStatsSeries, ModelTokenStats,
-    PeriodTokenStats, RequestEvent, RequestLog,
+    PeriodTokenStats, RequestEvent, RequestLog, normalize_log_transport_filter,
 };
 
 /// 日志存储管理器
@@ -41,6 +41,17 @@ fn normalize_optional_db_text(value: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
+}
+
+fn websocket_log_sql_predicate() -> &'static str {
+    "(format IN ('responses-websocket', 'openai-responses-websocket')
+      OR upstream_status_code = 101
+      OR (websocket_stage IS NOT NULL AND TRIM(websocket_stage) <> '')
+      OR (websocket_proxy_type IS NOT NULL AND TRIM(websocket_proxy_type) <> '')
+      OR (websocket_proxy_endpoint IS NOT NULL AND TRIM(websocket_proxy_endpoint) <> '')
+      OR (websocket_upstream_target IS NOT NULL AND TRIM(websocket_upstream_target) <> '')
+      OR websocket_retryable IS NOT NULL
+      OR (error_message IS NOT NULL AND LOWER(error_message) LIKE '%websocket%'))"
 }
 
 impl CodexLogStorage {
@@ -411,6 +422,14 @@ impl CodexLogStorage {
                     " AND member_code = '{}'",
                     member_code.trim().replace('\'', "''")
                 ));
+            }
+        }
+        if let Some(transport) = normalize_log_transport_filter(query.transport.as_deref()) {
+            let websocket_filter = websocket_log_sql_predicate();
+            match transport {
+                "websocket" => sql.push_str(&format!(" AND {websocket_filter}")),
+                "http" => sql.push_str(&format!(" AND NOT {websocket_filter}")),
+                _ => {}
             }
         }
 
@@ -989,4 +1008,94 @@ fn ensure_column_exists(
     .map_err(|e| format!("Failed to add column {}.{}: {}", table_name, column_name, e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodexLogStorage, LogQuery, RequestLog};
+    use tempfile::tempdir;
+
+    fn sample_request_log(id: &str) -> RequestLog {
+        RequestLog {
+            id: id.to_string(),
+            timestamp: 1_760_000_000,
+            account_id: "acc_1".to_string(),
+            account_email: "demo@example.com".to_string(),
+            model: "gpt-5".to_string(),
+            format: "openai-responses".to_string(),
+            input_tokens: 10,
+            output_tokens: 20,
+            total_tokens: 30,
+            status: "success".to_string(),
+            error_message: None,
+            request_duration_ms: Some(1200),
+            request_path: Some("/v1/responses".to_string()),
+            upstream_path: Some("/backend-api/codex/responses".to_string()),
+            upstream_status_code: Some(200),
+            upstream_request_id: None,
+            upstream_cf_ray: None,
+            websocket_stage: None,
+            websocket_proxy_type: None,
+            websocket_proxy_endpoint: None,
+            websocket_upstream_target: None,
+            websocket_retryable: None,
+            gateway_profile_id: None,
+            gateway_profile_name: None,
+            member_code: None,
+            role_title: None,
+            display_label: None,
+            api_key_suffix: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn query_logs_filters_by_transport_for_http_and_websocket() {
+        let dir = tempdir().expect("temp dir");
+        let storage = CodexLogStorage::new(dir.path().to_path_buf()).expect("storage");
+
+        let http_log = sample_request_log("req_http");
+        let mut websocket_log = sample_request_log("req_ws");
+        websocket_log.upstream_status_code = Some(101);
+
+        storage
+            .write_logs_internal(&[http_log.clone(), websocket_log.clone()])
+            .expect("write logs");
+
+        let websocket_page = storage
+            .query_logs(&LogQuery {
+                limit: Some(50),
+                offset: Some(0),
+                start_ts: None,
+                end_ts: None,
+                model: None,
+                format: None,
+                status: None,
+                account_id: None,
+                member_code: None,
+                transport: Some("ws".to_string()),
+            })
+            .expect("query websocket logs");
+
+        assert_eq!(websocket_page.total, 1);
+        assert_eq!(websocket_page.items[0].id, websocket_log.id);
+
+        let http_page = storage
+            .query_logs(&LogQuery {
+                limit: Some(50),
+                offset: Some(0),
+                start_ts: None,
+                end_ts: None,
+                model: None,
+                format: None,
+                status: None,
+                account_id: None,
+                member_code: None,
+                transport: Some("http".to_string()),
+            })
+            .expect("query http logs");
+
+        assert_eq!(http_page.total, 1);
+        assert_eq!(http_page.items[0].id, http_log.id);
+    }
 }

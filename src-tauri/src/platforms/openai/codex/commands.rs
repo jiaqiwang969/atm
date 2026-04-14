@@ -76,6 +76,8 @@ const MAX_QUOTA_REFRESH_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const CODEX_GATEWAY_PROFILE_ID: &str = "codex-default";
 const CODEX_GATEWAY_PROFILE_NAME: &str = "Codex Default";
 const CODEX_GATEWAY_PROFILE_NAME_PREFIX: &str = "Codex Key";
+const PERIODIC_QUOTA_REFRESH_TRANSIENT_FAILURE_STREAK_LIMIT: usize = 5;
+const PERIODIC_QUOTA_REFRESH_TRANSIENT_FAILURE_SAMPLE_LIMIT: usize = 3;
 
 fn normalize_optional_text(value: Option<&String>) -> Option<String> {
     value.and_then(|text| {
@@ -97,6 +99,18 @@ fn normalize_optional_url(value: Option<&String>) -> Option<String> {
             Some(trimmed)
         }
     })
+}
+
+fn compact_periodic_quota_refresh_error(error: &str) -> String {
+    const MAX_LEN: usize = 180;
+
+    let single_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= MAX_LEN {
+        return single_line;
+    }
+
+    let truncated: String = single_line.chars().take(MAX_LEN).collect();
+    format!("{}...", truncated)
 }
 
 fn normalize_access_fields(config: &mut CodexServerConfig) {
@@ -1566,7 +1580,6 @@ async fn start_periodic_quota_refresh(
         interval.tick().await;
         loop {
             interval.tick().await;
-            println!("[Codex] Starting periodic quota refresh...");
 
             let accounts =
                 match crate::platforms::openai::modules::storage::list_accounts(&app).await {
@@ -1577,8 +1590,38 @@ async fn start_periodic_quota_refresh(
                     }
                 };
 
+            #[derive(Debug)]
+            enum PeriodicQuotaRefreshOutcome {
+                Skipped,
+                Refreshed,
+                Invalidated,
+                Failed,
+                TransientTransportFailed(Option<String>),
+            }
+
+            let total_eligible = accounts
+                .iter()
+                .filter(|account| {
+                    account.account_type
+                        != crate::platforms::openai::models::account::AccountType::API
+                        && !account
+                            .quota
+                            .as_ref()
+                            .map(|q| q.is_forbidden)
+                            .unwrap_or(false)
+                        && !account.rt_invalid
+                })
+                .count();
+
+            let mut attempted = 0;
             let mut refreshed = 0;
-            for mut account in accounts {
+            let mut invalidated = 0;
+            let mut failed = 0;
+            let mut transient_transport_failed = 0;
+            let mut transient_failure_samples = Vec::new();
+            let mut transient_failure_streak = 0;
+            let mut skipped_remaining_due_to_transport = 0;
+            for account in accounts {
                 if account.account_type
                     == crate::platforms::openai::models::account::AccountType::API
                 {
@@ -1596,62 +1639,178 @@ async fn start_periodic_quota_refresh(
                     continue;
                 }
 
-                match crate::platforms::openai::modules::account::refresh_quota_and_backfill(
-                    &mut account,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        if let Err(e) =
-                            crate::platforms::openai::modules::storage::save_account(&app, &account)
+                attempted += 1;
+                let account_id = account.id.clone();
+                let outcome =
+                    crate::platforms::openai::modules::account::with_account_refresh_lock(
+                        &account_id,
+                        || async {
+                            let mut account =
+                                match crate::platforms::openai::modules::storage::load_account(
+                                    &app,
+                                    &account_id,
+                                )
                                 .await
-                        {
-                            eprintln!("[Codex] Failed to save account {}: {}", account.email, e);
-                        } else {
-                            refreshed += 1;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[Codex] Failed to refresh quota for {}: {}",
-                            account.email, e
-                        );
-                        // 与 openai_fetch_quota 一致：失败时仍保存（如 refresh_token_reused 已置 rt_invalid）
-                        match crate::platforms::openai::modules::storage::save_account(
-                            &app, &account,
-                        )
-                        .await
-                        {
-                            Ok(()) if account.rt_invalid => {
-                                if let Ok(accs) =
-                                    crate::platforms::openai::modules::storage::list_accounts(&app)
-                                        .await
                                 {
-                                    pool_ref.refresh_from_accounts(&accs).await;
+                                    Ok(account) => account,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[Codex] Failed to reload account {}: {}",
+                                            account_id, e
+                                        );
+                                        return PeriodicQuotaRefreshOutcome::Failed;
+                                    }
+                                };
+
+                            if account.account_type
+                                == crate::platforms::openai::models::account::AccountType::API
+                            {
+                                return PeriodicQuotaRefreshOutcome::Skipped;
+                            }
+                            if account
+                                .quota
+                                .as_ref()
+                                .map(|q| q.is_forbidden)
+                                .unwrap_or(false)
+                                || account.rt_invalid
+                            {
+                                return PeriodicQuotaRefreshOutcome::Skipped;
+                            }
+
+                            match crate::platforms::openai::modules::account::refresh_quota_and_backfill(
+                                &mut account,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    if let Err(e) =
+                                        crate::platforms::openai::modules::storage::save_account(
+                                            &app, &account,
+                                        )
+                                        .await
+                                    {
+                                        eprintln!(
+                                            "[Codex] Failed to save account {}: {}",
+                                            account.email, e
+                                        );
+                                        PeriodicQuotaRefreshOutcome::Failed
+                                    } else {
+                                        PeriodicQuotaRefreshOutcome::Refreshed
+                                    }
+                                }
+                                Err(e) => {
+                                    // 与 openai_fetch_quota 一致：失败时仍保存（如 refresh_token_reused 已置 rt_invalid）
+                                    match crate::platforms::openai::modules::storage::save_account(
+                                        &app, &account,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) if account.rt_invalid => {
+                                            PeriodicQuotaRefreshOutcome::Invalidated
+                                        }
+                                        Ok(()) => {
+                                            if crate::platforms::openai::modules::account::is_transient_transport_error(&e) {
+                                                let sample = format!(
+                                                    "{}: {}",
+                                                    account.email,
+                                                    compact_periodic_quota_refresh_error(&e)
+                                                );
+                                                PeriodicQuotaRefreshOutcome::TransientTransportFailed(Some(sample))
+                                            } else {
+                                                eprintln!(
+                                                    "[Codex] Failed to refresh quota for {}: {}",
+                                                    account.email, e
+                                                );
+                                                PeriodicQuotaRefreshOutcome::Failed
+                                            }
+                                        }
+                                        Err(save_e) => {
+                                            eprintln!(
+                                                "[Codex] Failed to save account after refresh error {}: {}",
+                                                account.email, save_e
+                                            );
+                                            PeriodicQuotaRefreshOutcome::Failed
+                                        }
+                                    }
                                 }
                             }
-                            Err(save_e) => {
-                                eprintln!(
-                                    "[Codex] Failed to save account after refresh error {}: {}",
-                                    account.email, save_e
-                                );
+                        },
+                    )
+                    .await;
+
+                match outcome {
+                    PeriodicQuotaRefreshOutcome::Skipped => {}
+                    PeriodicQuotaRefreshOutcome::Refreshed => {
+                        transient_failure_streak = 0;
+                        refreshed += 1;
+                    }
+                    PeriodicQuotaRefreshOutcome::Invalidated => {
+                        transient_failure_streak = 0;
+                        invalidated += 1;
+                    }
+                    PeriodicQuotaRefreshOutcome::Failed => {
+                        transient_failure_streak = 0;
+                        failed += 1;
+                    }
+                    PeriodicQuotaRefreshOutcome::TransientTransportFailed(sample) => {
+                        transient_transport_failed += 1;
+                        transient_failure_streak += 1;
+                        if let Some(sample) = sample {
+                            if transient_failure_samples.len()
+                                < PERIODIC_QUOTA_REFRESH_TRANSIENT_FAILURE_SAMPLE_LIMIT
+                            {
+                                transient_failure_samples.push(sample);
                             }
-                            _ => {}
+                        }
+                        if transient_failure_streak
+                            >= PERIODIC_QUOTA_REFRESH_TRANSIENT_FAILURE_STREAK_LIMIT
+                        {
+                            skipped_remaining_due_to_transport =
+                                total_eligible.saturating_sub(attempted);
+                            break;
                         }
                     }
                 }
             }
 
-            if let Ok(accounts) =
-                crate::platforms::openai::modules::storage::list_accounts(&app).await
-            {
-                pool_ref.refresh_from_accounts(&accounts).await;
+            if refreshed > 0 || invalidated > 0 {
+                if let Ok(accounts) =
+                    crate::platforms::openai::modules::storage::list_accounts(&app).await
+                {
+                    pool_ref.refresh_from_accounts(&accounts).await;
+                }
             }
 
-            println!(
-                "[Codex] Periodic quota refresh completed: {} accounts refreshed",
-                refreshed
-            );
+            if refreshed > 0 || invalidated > 0 || failed > 0 || transient_transport_failed > 0 {
+                println!(
+                    "[Codex] Periodic quota refresh completed: eligible={}, attempted={}, refreshed={}, invalidated={}, failed={}, transient_network_failures={}",
+                    total_eligible,
+                    attempted,
+                    refreshed,
+                    invalidated,
+                    failed,
+                    transient_transport_failed
+                );
+                if transient_transport_failed > 0 {
+                    let mut summary = format!(
+                        "[Codex] Periodic quota refresh network/proxy unstable: transient_failures={}",
+                        transient_transport_failed
+                    );
+                    if skipped_remaining_due_to_transport > 0 {
+                        summary.push_str(&format!(
+                            ", skipped_remaining={}",
+                            skipped_remaining_due_to_transport
+                        ));
+                    }
+                    if !transient_failure_samples.is_empty() {
+                        summary.push_str(&format!(
+                            ", samples={}",
+                            transient_failure_samples.join(" | ")
+                        ));
+                    }
+                    println!("{}", summary);
+                }
+            }
         }
     });
 

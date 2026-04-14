@@ -433,12 +433,64 @@ pub struct LogQuery {
     pub account_id: Option<String>,
     #[serde(default)]
     pub member_code: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogPage {
     pub total: usize,
     pub items: Vec<RequestLog>,
+}
+
+fn has_non_empty_log_text(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|text| !text.is_empty())
+}
+
+pub fn normalize_log_transport_filter(value: Option<&str>) -> Option<&'static str> {
+    let trimmed = value.map(str::trim).filter(|text| !text.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("websocket") || trimmed.eq_ignore_ascii_case("ws") {
+        return Some("websocket");
+    }
+    if trimmed.eq_ignore_ascii_case("http") {
+        return Some("http");
+    }
+    None
+}
+
+pub fn is_request_log_websocket(log: &RequestLog) -> bool {
+    let normalized_format = log.format.trim();
+    if normalized_format.eq_ignore_ascii_case("responses-websocket")
+        || normalized_format.eq_ignore_ascii_case("openai-responses-websocket")
+    {
+        return true;
+    }
+
+    if log.upstream_status_code == Some(101) {
+        return true;
+    }
+
+    if has_non_empty_log_text(log.websocket_stage.as_deref())
+        || has_non_empty_log_text(log.websocket_proxy_type.as_deref())
+        || has_non_empty_log_text(log.websocket_proxy_endpoint.as_deref())
+        || has_non_empty_log_text(log.websocket_upstream_target.as_deref())
+        || log.websocket_retryable.is_some()
+    {
+        return true;
+    }
+
+    log.error_message
+        .as_deref()
+        .map(|message| message.to_ascii_lowercase().contains("websocket"))
+        .unwrap_or(false)
+}
+
+pub fn infer_request_log_transport(log: &RequestLog) -> &'static str {
+    if is_request_log_websocket(log) {
+        "websocket"
+    } else {
+        "http"
+    }
 }
 
 // ==================== 错误处理 ====================
@@ -466,3 +518,77 @@ pub enum CodexError {
 
 // Warp Rejection implementation
 impl warp::reject::Reject for CodexError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RequestLog, infer_request_log_transport, is_request_log_websocket,
+        normalize_log_transport_filter,
+    };
+
+    fn sample_request_log() -> RequestLog {
+        RequestLog {
+            id: "req_1".to_string(),
+            timestamp: 0,
+            account_id: "acc_1".to_string(),
+            account_email: "demo@example.com".to_string(),
+            model: "gpt-5".to_string(),
+            format: "openai-responses".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            status: "success".to_string(),
+            error_message: None,
+            request_duration_ms: None,
+            request_path: None,
+            upstream_path: None,
+            upstream_status_code: None,
+            upstream_request_id: None,
+            upstream_cf_ray: None,
+            websocket_stage: None,
+            websocket_proxy_type: None,
+            websocket_proxy_endpoint: None,
+            websocket_upstream_target: None,
+            websocket_retryable: None,
+            gateway_profile_id: None,
+            gateway_profile_name: None,
+            member_code: None,
+            role_title: None,
+            display_label: None,
+            api_key_suffix: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn infer_request_log_transport_marks_websocket_entries() {
+        let mut log = sample_request_log();
+        log.format = "responses-websocket".to_string();
+
+        assert!(is_request_log_websocket(&log));
+        assert_eq!(infer_request_log_transport(&log), "websocket");
+    }
+
+    #[test]
+    fn infer_request_log_transport_marks_http_entries() {
+        let log = sample_request_log();
+
+        assert!(!is_request_log_websocket(&log));
+        assert_eq!(infer_request_log_transport(&log), "http");
+    }
+
+    #[test]
+    fn normalize_log_transport_filter_accepts_supported_aliases() {
+        assert_eq!(
+            normalize_log_transport_filter(Some("websocket")),
+            Some("websocket")
+        );
+        assert_eq!(
+            normalize_log_transport_filter(Some("WS")),
+            Some("websocket")
+        );
+        assert_eq!(normalize_log_transport_filter(Some("http")), Some("http"));
+        assert_eq!(normalize_log_transport_filter(Some("  ")), None);
+        assert_eq!(normalize_log_transport_filter(Some("grpc")), None);
+    }
+}

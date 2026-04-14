@@ -761,11 +761,56 @@
                   </div>
                 </template>
               </FloatingDropdown>
+              <FloatingDropdown placement="bottom-end" :offset="4">
+                <template #trigger="{ isOpen }">
+                  <button
+                    class="btn btn--secondary btn--sm h-8 flex items-center gap-1 px-2"
+                    :class="{ 'btn--light': !isOpen }"
+                    type="button"
+                  >
+                    <span class="text-[13px]">{{ getLogTransportLabel(logTransportFilter) }}</span>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M6 9l6 6 6-6"/>
+                    </svg>
+                  </button>
+                </template>
+                <template #default="{ close }">
+                  <div class="py-1">
+                    <button
+                      v-for="transport in logTransportOptions"
+                      :key="transport.value"
+                      class="dropdown-item flex items-center gap-2 px-3 py-1.5 text-[13px]"
+                      :class="{ 'bg-primary/10': transport.value === logTransportFilter }"
+                      @click="selectLogTransport(transport.value, close)"
+                    >
+                      <span>{{ transport.label }}</span>
+                    </button>
+                  </div>
+                </template>
+              </FloatingDropdown>
             </div>
           </div>
 
           <div class="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1.65fr)_minmax(320px,1fr)]">
             <div class="flex min-h-0 flex-col rounded-lg border border-border/60">
+              <div class="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2 text-[11px]">
+                <span class="text-text-muted">{{ $t('platform.openai.codexDialog.transportOverview') }}</span>
+                <span class="badge badge--sm">
+                  {{ $t('platform.openai.codexDialog.transportVisibleCount', { count: visibleLogTransportSummary.total }) }}
+                </span>
+                <span class="badge badge--sm" :class="visibleLogTransportSummary.websocket > 0 ? 'badge--success-tech' : ''">
+                  {{ $t('platform.openai.codexDialog.transportSummaryWebSocket', { count: visibleLogTransportSummary.websocket }) }}
+                </span>
+                <span class="badge badge--sm">
+                  {{ $t('platform.openai.codexDialog.transportSummaryHttp', { count: visibleLogTransportSummary.http }) }}
+                </span>
+                <span
+                  class="badge badge--sm"
+                  :class="visibleLogTransportSummary.upgraded > 0 ? 'badge--success-tech' : ''"
+                >
+                  {{ $t('platform.openai.codexDialog.transportSummaryUpgraded', { count: visibleLogTransportSummary.upgraded }) }}
+                </span>
+              </div>
               <div class="min-h-0 flex-1 overflow-y-auto rounded-t-lg">
                 <table class="table table-fixed">
                   <thead class="sticky top-0 z-10 overflow-hidden rounded-t-lg bg-bg-base">
@@ -812,8 +857,11 @@
                       </td>
                       <td class="font-mono text-[11px] truncate"><span class="inline-block -mb-1" v-tooltip="log.model">{{ log.model }}</span></td>
                       <td class="text-[11px]">
-                        <span class="inline-block -mb-1 truncate" v-tooltip="buildLogRouteTooltip(log)">
-                          {{ formatLogFormat(log.format) }}
+                        <span class="inline-flex max-w-full items-center gap-1" v-tooltip="buildLogRouteTooltip(log)">
+                          <span class="inline-block -mb-1 truncate">
+                            {{ buildLogFormatLabel(log) }}
+                          </span>
+                          <span v-if="isWebsocketLog(log)" class="badge badge--sm">WS</span>
                         </span>
                         <span class="mt-0.5 block truncate font-mono text-[10px] text-text-muted" v-tooltip="buildLogRouteTooltip(log)">
                           {{ buildLogPrimaryPath(log) }}
@@ -900,8 +948,25 @@
                       <div class="mt-1 break-all font-mono text-[12px]">{{ selectedLog.model || '-' }}</div>
                     </div>
                     <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.transport') }}</div>
+                      <div class="mt-1 flex flex-wrap items-center gap-2 text-[12px]">
+                        <span>{{ buildLogTransportLabel(selectedLog) }}</span>
+                        <span v-if="isWebsocketLog(selectedLog)" class="badge badge--sm">WS</span>
+                      </div>
+                      <div class="mt-1 text-[11px] text-text-muted">{{ buildLogTransportHint(selectedLog) }}</div>
+                    </div>
+                    <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3">
                       <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.format') }}</div>
-                      <div class="mt-1 text-[12px]">{{ formatLogFormat(selectedLog.format) }}</div>
+                      <div class="mt-1 flex flex-wrap items-center gap-2 text-[12px]">{{ formatLogFormat(selectedLog.format) }}</div>
+                    </div>
+                    <div
+                      :class="[
+                        'p-3 text-[12px] sm:col-span-2 rounded-lg border',
+                        getLogTransportMeaningCardClass(selectedLog)
+                      ]"
+                    >
+                      <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.transportMeaning') }}</div>
+                      <div class="mt-1 leading-5">{{ buildLogTransportMeaning(selectedLog) }}</div>
                     </div>
                     <div class="rounded-lg border border-border/60 bg-bg-base/70 p-3 sm:col-span-2">
                       <div class="text-[11px] text-text-muted">{{ $t('platform.openai.codexDialog.requestPath') }}</div>
@@ -1117,12 +1182,19 @@ const logStatusOptions = [
   { value: 'error', label: 'error' }
 ]
 
+const logTransportOptions = [
+  { value: '', label: $t('platform.openai.codexDialog.allTransport') },
+  { value: 'http', label: $t('platform.openai.codexDialog.transportHttp') },
+  { value: 'websocket', label: $t('platform.openai.codexDialog.transportWebSocket') }
+]
+
 const logPage = ref({ total: 0, items: [] })
 const logLimit = ref(50)
 const logOffset = ref(0)
 const logAccountFilter = ref('')
 const logModelFilter = ref('')
 const logStatusFilter = ref('')
+const logTransportFilter = ref('')
 const logRange = ref('7d')
 const selectedLogId = ref('')
 const requestEvents = ref([])
@@ -1135,6 +1207,27 @@ const dailyStatsSeries = ref([])
 const selectedLog = computed(() =>
   logPage.value.items.find(log => log.id === selectedLogId.value) || null
 )
+const visibleLogTransportSummary = computed(() => {
+  const items = Array.isArray(logPage.value.items) ? logPage.value.items : []
+  let websocket = 0
+  let upgraded = 0
+
+  for (const log of items) {
+    if (isWebsocketLog(log)) {
+      websocket += 1
+      if (Number(log?.upstreamStatusCode || 0) === 101) {
+        upgraded += 1
+      }
+    }
+  }
+
+  return {
+    total: items.length,
+    websocket,
+    http: Math.max(0, items.length - websocket),
+    upgraded
+  }
+})
 
 const resolvedDailyStatsSeries = computed(() => {
   if (!Array.isArray(dailyStatsSeries.value) || dailyStatsSeries.value.length === 0) {
@@ -1248,10 +1341,40 @@ const formatEventTs = (timestampMs) => {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
 }
 
+const normalizeLogFormatValue = (value) => String(value || '').trim()
+
+const isWebsocketLog = (log) => {
+  if (!log || typeof log !== 'object') return false
+
+  const normalizedFormat = normalizeLogFormatValue(log.format)
+  if (normalizedFormat === 'responses-websocket' || normalizedFormat === 'openai-responses-websocket') {
+    return true
+  }
+
+  if (Number(log.upstreamStatusCode || 0) === 101) {
+    return true
+  }
+
+  if (
+    log.websocketStage ||
+    log.websocketProxyType ||
+    log.websocketProxyEndpoint ||
+    log.websocketUpstreamTarget ||
+    typeof log.websocketRetryable === 'boolean'
+  ) {
+    return true
+  }
+
+  return String(log.errorMessage || '').toLowerCase().includes('websocket')
+}
+
 const formatLogFormat = (value) => {
-  const normalized = String(value || '').trim()
+  const normalized = normalizeLogFormatValue(value)
   switch (normalized) {
     case 'openai-responses':
+      return 'responses'
+    case 'responses-websocket':
+    case 'openai-responses-websocket':
       return 'responses'
     case 'openai-responses-compact':
       return 'compact'
@@ -1264,6 +1387,57 @@ const formatLogFormat = (value) => {
   }
 }
 
+const buildLogFormatLabel = (log) => {
+  const base = formatLogFormat(log?.format)
+  if (base === '-') return base
+  return isWebsocketLog(log) ? `${base} · ws` : base
+}
+
+const getLogTransportValue = (log) => (isWebsocketLog(log) ? 'websocket' : 'http')
+
+const buildLogTransportLabel = (log) => getLogTransportLabel(getLogTransportValue(log))
+
+const hasWebsocketUpgrade = (log) => isWebsocketLog(log) && Number(log?.upstreamStatusCode || 0) === 101
+
+const buildLogTransportHint = (log) => {
+  if (isWebsocketLog(log)) {
+    if (hasWebsocketUpgrade(log)) {
+      return $t('platform.openai.codexDialog.transportWebSocketUpgrade')
+    }
+    return $t('platform.openai.codexDialog.transportWebSocketHint')
+  }
+
+  const statusCode = Number(log?.upstreamStatusCode || 0)
+  if (statusCode > 0) {
+    return $t('platform.openai.codexDialog.transportHttpStatusHint', { status: statusCode })
+  }
+  return $t('platform.openai.codexDialog.transportHttpHint')
+}
+
+const buildLogTransportMeaning = (log) => {
+  if (isWebsocketLog(log)) {
+    if (hasWebsocketUpgrade(log)) {
+      return String(log?.status || '').trim() === 'success'
+        ? $t('platform.openai.codexDialog.transportMeaningWebSocketReady')
+        : $t('platform.openai.codexDialog.transportMeaningWebSocketUpgraded')
+    }
+    return $t('platform.openai.codexDialog.transportMeaningWebSocketAttempted')
+  }
+
+  return $t('platform.openai.codexDialog.transportMeaningHttp')
+}
+
+const getLogTransportMeaningCardClass = (log) => {
+  if (isWebsocketLog(log)) {
+    if (hasWebsocketUpgrade(log) && String(log?.status || '').trim() === 'success') {
+      return 'border-success/30 bg-success/5 text-success'
+    }
+    return 'border-warning/30 bg-warning/5'
+  }
+
+  return 'border-border/60 bg-bg-base/70'
+}
+
 const buildLogPrimaryPath = (log) => {
   if (!log || typeof log !== 'object') return '-'
   return String(log.requestPath || log.upstreamPath || '').trim() || '-'
@@ -1273,6 +1447,7 @@ const buildLogRouteTooltip = (log) => {
   if (!log || typeof log !== 'object') return ''
 
   const lines = [
+    `${$t('platform.openai.codexDialog.transport')}: ${buildLogTransportLabel(log)}`,
     `${$t('platform.openai.codexDialog.requestPath')}: ${String(log.requestPath || '').trim() || '-'}`,
     `${$t('platform.openai.codexDialog.upstreamPath')}: ${String(log.upstreamPath || '').trim() || '-'}`
   ]
@@ -1842,14 +2017,25 @@ const loadPoolStatus = async () => {
   }
 }
 
+const isCodexAccountExpired = (account) => {
+  const expiresAt = Number(account?.token?.expiresAt || 0)
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) return true
+  return expiresAt <= Math.floor(Date.now() / 1000)
+}
+
+const isCodexEligibleAccount = (account) => {
+  return account?.accountType === 'oauth' &&
+    account?.token &&
+    !account?.rtInvalid &&
+    !account?.quota?.isForbidden &&
+    !isCodexAccountExpired(account)
+}
+
 const loadAccounts = async () => {
   try {
     const raw = await invoke('openai_list_accounts')
     const accounts = toCamel(raw)
-    // 过滤出可用的 OAuth 账号
-    availableAccounts.value = accounts.filter((a) =>
-      a.accountType === 'oauth' && a.token && !a.token.isExpired
-    )
+    availableAccounts.value = accounts.filter(isCodexEligibleAccount)
   } catch {
     availableAccounts.value = []
   }
@@ -1909,6 +2095,11 @@ const getLogRangeLabel = (value) => {
 
 const getLogStatusLabel = (value) => {
   const option = logStatusOptions.find(s => s.value === value)
+  return option?.label || value
+}
+
+const getLogTransportLabel = (value) => {
+  const option = logTransportOptions.find(transport => transport.value === value)
   return option?.label || value
 }
 
@@ -1997,6 +2188,12 @@ const selectLogStatus = async (value, close) => {
   await reloadLogs()
 }
 
+const selectLogTransport = async (value, close) => {
+  logTransportFilter.value = value
+  close()
+  await reloadLogs()
+}
+
 const selectLogAccount = async (value, close) => {
   logAccountFilter.value = value
   close()
@@ -2060,6 +2257,7 @@ const loadLogs = async () => {
       endTs: range.endTs,
       model: logModelFilter.value.trim() || null,
       status: logStatusFilter.value || null,
+      transport: logTransportFilter.value || null,
       accountId: logAccountFilter.value.trim() || null,
       memberCode: currentMemberScopeParam()
     }

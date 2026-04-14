@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::models::{
-    AccountTokenStats, LogPage, LogQuery, ModelTokenStats, PeriodTokenStats, RequestLog, TokenStats,
+    AccountTokenStats, LogPage, LogQuery, ModelTokenStats, PeriodTokenStats, RequestLog,
+    TokenStats, infer_request_log_transport, normalize_log_transport_filter,
 };
 
 /// 请求日志记录器
@@ -269,6 +270,11 @@ fn matches_query(log: &RequestLog, query: &LogQuery) -> bool {
     if let Some(member_code) = &query.member_code {
         if !member_code.trim().is_empty() && log.member_code.as_deref() != Some(member_code.trim())
         {
+            return false;
+        }
+    }
+    if let Some(transport) = normalize_log_transport_filter(query.transport.as_deref()) {
+        if infer_request_log_transport(log) != transport {
             return false;
         }
     }
