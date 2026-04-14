@@ -1,10 +1,25 @@
 use crate::http_client::create_proxy_client;
 use crate::windsurf::models::token::{FirebaseTokenResponse, FirebaseUserInfo};
 
-// Windsurf 使用的 Firebase API Key
-const FIREBASE_API_KEY: &str = "ATM_WINDSURF_FIREBASE_API_KEY";
+const FIREBASE_API_KEY: Option<&str> = option_env!("ATM_WINDSURF_FIREBASE_API_KEY");
 const FIREBASE_AUTH_URL: &str = "https://identitytoolkit.googleapis.com/v1/accounts";
 const FIREBASE_TOKEN_URL: &str = "https://securetoken.googleapis.com/v1/token";
+
+fn resolve_firebase_api_key() -> Result<String, String> {
+    std::env::var("ATM_WINDSURF_FIREBASE_API_KEY")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            FIREBASE_API_KEY
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+        })
+        .ok_or_else(|| "ATM_WINDSURF_FIREBASE_API_KEY_NOT_CONFIGURED".to_string())
+}
 
 /// 使用邮箱密码登录 Firebase
 pub async fn login_with_email_password(
@@ -12,10 +27,11 @@ pub async fn login_with_email_password(
     password: &str,
 ) -> Result<FirebaseTokenResponse, String> {
     let client = create_proxy_client()?;
+    let firebase_api_key = resolve_firebase_api_key()?;
 
     let url = format!(
         "{}:signInWithPassword?key={}",
-        FIREBASE_AUTH_URL, FIREBASE_API_KEY
+        FIREBASE_AUTH_URL, firebase_api_key
     );
 
     let body = serde_json::json!({
@@ -58,8 +74,9 @@ pub async fn login_with_email_password(
 /// 使用 refresh_token 刷新 access_token
 pub async fn refresh_access_token(refresh_token: &str) -> Result<FirebaseTokenResponse, String> {
     let client = create_proxy_client()?;
+    let firebase_api_key = resolve_firebase_api_key()?;
 
-    let url = format!("{}?key={}", FIREBASE_TOKEN_URL, FIREBASE_API_KEY);
+    let url = format!("{}?key={}", FIREBASE_TOKEN_URL, firebase_api_key);
 
     let params = [
         ("grant_type", "refresh_token"),
@@ -108,8 +125,9 @@ pub async fn refresh_access_token(refresh_token: &str) -> Result<FirebaseTokenRe
 /// 获取用户信息
 pub async fn get_user_info(id_token: &str) -> Result<FirebaseUserInfo, String> {
     let client = create_proxy_client()?;
+    let firebase_api_key = resolve_firebase_api_key()?;
 
-    let url = format!("{}:lookup?key={}", FIREBASE_AUTH_URL, FIREBASE_API_KEY);
+    let url = format!("{}:lookup?key={}", FIREBASE_AUTH_URL, firebase_api_key);
 
     let body = serde_json::json!({
         "idToken": id_token

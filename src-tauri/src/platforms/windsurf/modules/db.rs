@@ -7,6 +7,24 @@ use serde::Serialize;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+const FIREBASE_AUTH_USER_API_KEY: Option<&str> = option_env!("ATM_WINDSURF_FIREBASE_AUTH_USER_API_KEY");
+
+fn resolve_firebase_auth_user_api_key() -> Result<String, String> {
+    std::env::var("ATM_WINDSURF_FIREBASE_AUTH_USER_API_KEY")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            FIREBASE_AUTH_USER_API_KEY
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+        })
+        .ok_or_else(|| "ATM_WINDSURF_FIREBASE_AUTH_USER_API_KEY_NOT_CONFIGURED".to_string())
+}
+
 /// 获取 Windsurf 数据库路径（跨平台）
 pub fn get_db_path() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
@@ -46,6 +64,8 @@ pub fn inject_token(
     user_id: &str,
     email: &str,
 ) -> Result<String, String> {
+    let firebase_auth_user_api_key = resolve_firebase_auth_user_api_key()?;
+
     // 1. 打开数据库
     let conn = Connection::open(db_path).map_err(|e| format!("Failed to open database: {}", e))?;
 
@@ -63,7 +83,7 @@ pub fn inject_token(
         },
         "createdAt": chrono::Utc::now().timestamp_millis().to_string(),
         "lastLoginAt": chrono::Utc::now().timestamp_millis().to_string(),
-        "apiKey": "ATM_WINDSURF_FIREBASE_AUTH_USER_API_KEY",
+        "apiKey": firebase_auth_user_api_key,
         "appName": "[DEFAULT]"
     });
 
@@ -77,7 +97,7 @@ pub fn inject_token(
     // 5. 写入数据库 - 更新 Firebase 用户状态
     let key = format!(
         "firebase:authUser:{}:[DEFAULT]",
-        "ATM_WINDSURF_FIREBASE_AUTH_USER_API_KEY"
+        user_data["apiKey"].as_str().unwrap_or_default()
     );
 
     conn.execute(
