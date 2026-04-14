@@ -1,15 +1,40 @@
 use crate::antigravity::models::token::{TokenResponse, UserInfo};
 use crate::http_client::create_proxy_client;
 
-// 使用 Antigravity Manager 的 OAuth 配置
-const CLIENT_ID: &str = "ATM_ANTIGRAVITY_CLIENT_ID";
-const CLIENT_SECRET: &str = "ATM_ANTIGRAVITY_CLIENT_SECRET";
+const CLIENT_ID: Option<&str> = option_env!("ATM_ANTIGRAVITY_CLIENT_ID");
+const CLIENT_SECRET: Option<&str> = option_env!("ATM_ANTIGRAVITY_CLIENT_SECRET");
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USER_INFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
+fn resolve_oauth_config(env_key: &str, compile_time_value: Option<&str>) -> Result<String, String> {
+    std::env::var(env_key)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            compile_time_value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+        })
+        .ok_or_else(|| format!("{}_NOT_CONFIGURED", env_key))
+}
+
+fn resolve_client_id() -> Result<String, String> {
+    resolve_oauth_config("ATM_ANTIGRAVITY_CLIENT_ID", CLIENT_ID)
+}
+
+fn resolve_client_secret() -> Result<String, String> {
+    resolve_oauth_config("ATM_ANTIGRAVITY_CLIENT_SECRET", CLIENT_SECRET)
+}
+
 /// 生成 OAuth 授权 URL
-pub fn get_auth_url(redirect_uri: &str) -> String {
+pub fn get_auth_url(redirect_uri: &str) -> Result<String, String> {
+    let client_id = resolve_client_id()?;
+
     // 使用 Antigravity 需要的完整 scopes
     let scopes = vec![
         "https://www.googleapis.com/auth/cloud-platform",
@@ -21,7 +46,7 @@ pub fn get_auth_url(redirect_uri: &str) -> String {
     .join(" ");
 
     let params = vec![
-        ("client_id", CLIENT_ID),
+        ("client_id", client_id.as_str()),
         ("redirect_uri", redirect_uri),
         ("response_type", "code"),
         ("scope", &scopes),
@@ -30,17 +55,20 @@ pub fn get_auth_url(redirect_uri: &str) -> String {
         ("include_granted_scopes", "true"),
     ];
 
-    let url = url::Url::parse_with_params(AUTH_URL, &params).expect("Invalid Auth URL");
-    url.to_string()
+    let url = url::Url::parse_with_params(AUTH_URL, &params)
+        .map_err(|e| format!("Invalid Auth URL: {}", e))?;
+    Ok(url.to_string())
 }
 
 /// 使用 Authorization Code 交换 Token
 pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenResponse, String> {
     let client = create_proxy_client()?;
+    let client_id = resolve_client_id()?;
+    let client_secret = resolve_client_secret()?;
 
     let params = [
-        ("client_id", CLIENT_ID),
-        ("client_secret", CLIENT_SECRET),
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
@@ -67,10 +95,12 @@ pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenRespon
 /// 使用 refresh_token 刷新 access_token
 pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, String> {
     let client = create_proxy_client()?;
+    let client_id = resolve_client_id()?;
+    let client_secret = resolve_client_secret()?;
 
     let params = [
-        ("client_id", CLIENT_ID),
-        ("client_secret", CLIENT_SECRET),
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ];
